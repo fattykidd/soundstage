@@ -12,6 +12,7 @@ mod levels;
 mod media;
 mod mkv;
 mod objects;
+mod setup;
 
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
@@ -66,8 +67,8 @@ impl Config {
             port: var("SOUNDSTAGE_PORT")
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(8098),
-            ffmpeg: var("FFMPEG").unwrap_or_else(|| "ffmpeg".into()),
-            ffprobe: var("FFPROBE").unwrap_or_else(|| "ffprobe".into()),
+            ffmpeg: setup::find_tool(var("FFMPEG"), "ffmpeg"),
+            ffprobe: setup::find_tool(var("FFPROBE"), "ffprobe"),
             jellyfin,
             path_map,
             demo_file: var("SOUNDSTAGE_DEMO_FILE"),
@@ -115,12 +116,21 @@ impl Current {
 struct App {
     config: Config,
     current: RwLock<Option<Current>>,
+    /// The track last asked about directly (`/api/track`), whatever is followed.
+    asked: Mutex<Option<Current>>,
     /// The file objects are read from, kept open between windows.
     track: Mutex<Option<(String, usize, Option<TrackSource>)>>,
 }
 
 #[tokio::main]
 async fn main() {
+    let settings_file = setup::load_settings_file();
+    // HTTPS to Jellyfin, where it's used, goes through rustls with ring, which
+    // builds on every system without extra tools. (ring lacks rustls's newer
+    // post-quantum key exchange, hence the deprecation; a Jellyfin on the home
+    // network doesn't need it.)
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // The truehd parser notes every oddity it meets in a track's metadata (such
     // as "drc_start_up_gain too large"), many times a second. They don't affect
     // the objects, so only its errors are shown. RUST_LOG overrides this.
@@ -131,15 +141,21 @@ async fn main() {
         .with_env_filter(filter)
         .init();
     let config = Config::from_env();
+    tracing::info!("Soundstage {}", env!("CARGO_PKG_VERSION"));
+    if let Some(file) = settings_file {
+        tracing::info!("Settings from {}", file.display());
+    }
+    tracing::info!("Using {} and {}", config.ffmpeg, config.ffprobe);
     if config.jellyfin.is_none() && config.demo_file.is_none() {
         tracing::warn!(
-            "Neither JELLYFIN_URL and JELLYFIN_API_KEY nor SOUNDSTAGE_DEMO_FILE is set: nothing to show."
+            "Neither JELLYFIN_URL and JELLYFIN_API_KEY nor SOUNDSTAGE_DEMO_FILE is set (in soundstage.env or the environment): nothing to show."
         );
     }
     let port = config.port;
     let app = Arc::new(App {
         config,
         current: RwLock::new(None),
+        asked: Mutex::new(None),
         track: Mutex::new(None),
     });
     tokio::spawn(follow(app.clone()));
@@ -148,6 +164,7 @@ async fn main() {
         .route("/", get(|| async { Html(PAGE) }))
         .route("/api/now", get(now))
         .route("/api/window", get(window))
+        .route("/api/track", get(track))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
@@ -279,12 +296,12 @@ async fn start(
     })
 }
 
+/// What a track is, for the page and for players asking about one.
 #[derive(Serialize)]
-struct Now {
-    playing: bool,
+struct Track {
     title: String,
     format: String,
-    /// The format in parts, for the page's badges; the first is the immersive format, if any.
+    /// The format in parts, for badges; the first is the immersive format, if any.
     badges: Vec<String>,
     /// "atmos", "dtsx" or "channels".
     kind: &'static str,
@@ -292,19 +309,11 @@ struct Now {
     objects: bool,
     /// The layout rests on testing rather than a published specification.
     experimental: bool,
-    position: f64,
-    paused: bool,
-    duration: Option<f64>,
-    demo: bool,
-    /// SOUNDSTAGE_OFFSET_MS: the page's starting sync.
-    offset_ms: i64,
 }
 
-async fn now(State(app): State<Arc<App>>) -> Json<Now> {
-    let current = app.current.read().await;
-    Json(match current.as_ref() {
-        Some(c) => Now {
-            playing: true,
+impl Track {
+    fn of(c: &Current) -> Track {
+        Track {
             title: c.title.clone(),
             format: match &c.kind {
                 Kind::DtsX { format, .. } => format.clone(),
@@ -331,33 +340,105 @@ async fn now(State(app): State<Arc<App>>) -> Json<Now> {
                     ..
                 }
             ),
-            position: c.position(),
-            paused: c.position.paused(),
-            duration: c.duration,
-            demo: c.demo,
-            offset_ms: app.config.offset_ms,
-        },
-        None => Now {
-            playing: false,
-            title: String::new(),
-            format: String::new(),
-            badges: Vec::new(),
-            kind: "channels",
-            objects: false,
-            experimental: false,
-            position: 0.0,
-            paused: false,
-            duration: None,
-            demo: false,
-            offset_ms: app.config.offset_ms,
-        },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Now {
+    playing: bool,
+    #[serde(flatten)]
+    track: Option<Track>,
+    position: f64,
+    paused: bool,
+    duration: Option<f64>,
+    demo: bool,
+    /// SOUNDSTAGE_OFFSET_MS: the page's starting sync.
+    offset_ms: i64,
+}
+
+/// What the page shows: the session followed, and where it is.
+async fn now(State(app): State<Arc<App>>) -> Json<Now> {
+    let current = app.current.read().await;
+    Json(Now {
+        playing: current.is_some(),
+        track: current.as_ref().map(Track::of),
+        position: current.as_ref().map_or(0.0, Current::position),
+        paused: current.as_ref().is_some_and(|c| c.position.paused()),
+        duration: current.as_ref().and_then(|c| c.duration),
+        demo: current.as_ref().is_some_and(|c| c.demo),
+        offset_ms: app.config.offset_ms,
     })
+}
+
+/// A track asked about directly, by Jellyfin item, version and audio stream,
+/// whatever session Soundstage follows: how a player such as JellyELEC draws the
+/// sound of what it plays itself.
+#[derive(Deserialize)]
+struct TrackQuery {
+    item: Option<String>,
+    source: Option<String>,
+    stream: Option<usize>,
+}
+
+/// What a track is: `/api/track?item=…&source=…&stream=…`.
+async fn track(State(app): State<Arc<App>>, Query(query): Query<TrackQuery>) -> Response {
+    match resolve(&app, &query).await {
+        Ok(current) => Json(Track::of(&current)).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// The track a request is about: the one asked for, or else the session followed.
+async fn resolve(app: &App, query: &TrackQuery) -> Result<Current, Response> {
+    let Some(item) = query.item.as_deref() else {
+        return app
+            .current
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "Nothing is playing").into_response());
+    };
+    let key = format!("{item}:{:?}:{:?}", query.source, query.stream);
+    let mut asked = app.asked.lock().await;
+    if let Some(current) = asked.as_ref().filter(|c| c.key == key) {
+        return Ok(current.clone());
+    }
+    let Some(jellyfin) = &app.config.jellyfin else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Jellyfin isn't set up").into_response());
+    };
+    let found = jellyfin
+        .item(item, query.source.as_deref())
+        .await
+        .map_err(|error| {
+            tracing::warn!("Couldn't ask Jellyfin about {item}: {error}");
+            (StatusCode::BAD_GATEWAY, "Couldn't reach Jellyfin").into_response()
+        })?;
+    let Some((title, path)) = found else {
+        return Err((StatusCode::NOT_FOUND, "No such item").into_response());
+    };
+    let path = app.config.local_path(&path);
+    let current = start(&app.config, key, title, &path, query.stream, false)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Couldn't read the file").into_response())?;
+    tracing::info!(
+        "Asked about {}: {}",
+        current.title,
+        Track::of(&current).format
+    );
+    *asked = Some(current.clone());
+    Ok(current)
 }
 
 #[derive(Deserialize)]
 struct WindowQuery {
     from: f64,
     seconds: f64,
+    // As in `TrackQuery`. (Not flattened: serde's flatten loses the numbers'
+    // types in a query string.)
+    item: Option<String>,
+    source: Option<String>,
+    stream: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -371,8 +452,14 @@ struct Window {
 /// The sound of `from..from+seconds` of what's playing: channel levels, and
 /// objects for an Atmos or DTS:X track.
 async fn window(State(app): State<Arc<App>>, Query(query): Query<WindowQuery>) -> Response {
-    let Some(current) = app.current.read().await.clone() else {
-        return (StatusCode::NOT_FOUND, "Nothing is playing").into_response();
+    let asked = TrackQuery {
+        item: query.item.clone(),
+        source: query.source.clone(),
+        stream: query.stream,
+    };
+    let current = match resolve(&app, &asked).await {
+        Ok(current) => current,
+        Err(response) => return response,
     };
     let from = query.from.max(0.0);
     let seconds = query.seconds.clamp(0.1, MAX_WINDOW_SECONDS);

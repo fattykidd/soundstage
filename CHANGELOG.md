@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0
+- Runs without Docker, on Linux (x86-64 and ARM), Windows and macOS: each
+  release has a download for each, and the README says how to set it up and
+  start it with the machine.
+- Settings can come from a `soundstage.env` file next to the program (or in the
+  folder it's started from), as well as the environment.
+- ffmpeg and ffprobe are found on the PATH or in Jellyfin's own folder, and the
+  first lines of the log say which were found. `FFMPEG` and `FFPROBE` set them.
+- HTTPS to Jellyfin goes through rustls with ring, which builds the same on
+  every system.
+- Players can ask about the track they're playing directly
+  (`/api/track` and `/api/window` with `item`, `source` and `stream`), whatever
+  session the page follows. JellyELEC's Sound view does.
+
 ## 0.3.0
 - Timing is counted from when the player made each report (Jellyfin's
   `LastPlaybackCheckIn`), not from when Soundstage next asked: tested against a

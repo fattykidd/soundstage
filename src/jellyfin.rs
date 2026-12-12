@@ -148,6 +148,23 @@ impl Jellyfin {
         }))
     }
 
+    /// An item's title and the file behind one of its versions, for a player
+    /// asking about it directly (`/api/track`). `None` if Jellyfin has no such item.
+    pub async fn item(
+        &self,
+        item_id: &str,
+        source_id: Option<&str>,
+    ) -> Result<Option<(String, String)>, reqwest::Error> {
+        let items: Items = self
+            .get(&format!("/Items?ids={item_id}&fields=Path,MediaSources"))
+            .await?;
+        let Some(item) = items.items.first() else {
+            return Ok(None);
+        };
+        let path = self.source_path(item_id, source_id).await?;
+        Ok(path.map(|path| (title(item), path)))
+    }
+
     /// The file behind one of an item's versions (or its first).
     async fn source_path(
         &self,

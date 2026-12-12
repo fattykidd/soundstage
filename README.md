@@ -43,8 +43,10 @@ by Basswaves; see [NOTICE.md](NOTICE.md).
 
 ## Running it
 
-It runs in Docker, on the server Jellyfin runs on, and needs to see the media
-at the same paths Jellyfin does.
+Soundstage runs on the machine Jellyfin runs on (or any machine that can read
+the same media at the same paths), in Docker or on its own.
+
+### With Docker
 
 1. Make a folder for it, such as `~/docker/soundstage`, and put
    [`compose.yaml`](compose.yaml) and [`.env.example`](.env.example) in it.
@@ -59,7 +61,58 @@ at the same paths Jellyfin does.
    ```
 5. Open `http://<server>:8098` and play something in Jellyfin.
 
-### Settings (`.env`)
+### Without Docker (Linux, Windows, macOS)
+
+Each [release](https://github.com/fattykidd/soundstage/releases) has a download
+for Linux (x86-64 and ARM, such as a Raspberry Pi or a NAS), Windows and macOS
+(Apple silicon and Intel). It's one program with the page built in.
+
+1. **Unpack it** somewhere it can stay, such as `/opt/soundstage`,
+   `C:\Program Files\Soundstage` or `~/Applications/Soundstage`.
+2. **Settings:** copy `soundstage.env.example` to `soundstage.env`, in the same
+   folder, and fill it in as for Docker (an API key from Jellyfin's
+   **Dashboard › API Keys**).
+3. **ffmpeg** decodes the sound. Soundstage finds Jellyfin's own copy where
+   Jellyfin keeps it (`/usr/lib/jellyfin-ffmpeg`, `C:\Program Files\Jellyfin\Server`,
+   the Jellyfin app on macOS), or ffmpeg on the PATH. Elsewhere, set `FFMPEG` and
+   `FFPROBE` in `soundstage.env`.
+4. **Paths:** where Jellyfin runs on the same machine outside Docker, the paths
+   it reports are already right. Where Jellyfin is in Docker and Soundstage
+   isn't, map one to the other with `SOUNDSTAGE_PATH_MAP`, for example
+   `/data/Movies=/mnt/Movies`.
+5. **Run it** and open `http://<this machine>:8098`. The first lines it prints
+   say which settings file and which ffmpeg it found.
+
+**Starting it with the machine**
+
+- **Linux (systemd):** save as `/etc/systemd/system/soundstage.service`, then
+  `sudo systemctl enable --now soundstage`:
+  ```ini
+  [Unit]
+  Description=Soundstage
+  After=network-online.target
+
+  [Service]
+  ExecStart=/opt/soundstage/soundstage
+  WorkingDirectory=/opt/soundstage
+  User=jellyfin
+  Restart=on-failure
+
+  [Install]
+  WantedBy=multi-user.target
+  ```
+  `User=` should be a user that can read your media; Jellyfin's own user can.
+- **Windows:** in Task Scheduler, **Create Task**: run whether the user is
+  logged on or not, trigger **At startup**, action **Start a program**:
+  `C:\Program Files\Soundstage\soundstage.exe`, with **Start in** set to that
+  folder. Windows may warn that the program is unrecognised the first time it
+  runs; it isn't signed.
+- **macOS:** the downloads aren't signed, so clear the download flag once:
+  `xattr -d com.apple.quarantine ~/Applications/Soundstage/soundstage`. To
+  start it at login, add it in **System Settings › General › Login Items**, or
+  use a launch agent that runs it with its folder as the working directory.
+
+### Settings (`.env`, or `soundstage.env` without Docker)
 
 | Setting | What it does |
 |---|---|
@@ -70,6 +123,7 @@ at the same paths Jellyfin does.
 | `SOUNDSTAGE_PORT` | The page's port. 8098 by default. |
 | `SOUNDSTAGE_PATH_MAP` | When Jellyfin's paths differ from this container's: `jellyfin-prefix=here-prefix`, comma separated. |
 | `SOUNDSTAGE_DEMO_FILE` | A file to loop while nothing is playing, to try the page. |
+| `FFMPEG`, `FFPROBE` | Where ffmpeg and ffprobe are, when Soundstage can't find them. |
 
 ## What it can and can't show
 
@@ -82,6 +136,19 @@ at the same paths Jellyfin does.
   made. What's left is your receiver's processing time: the Sync buttons, or
   `SOUNDSTAGE_OFFSET_MS`, move the view later to match what you hear.
 
+## For players: the API
+
+The page uses these, and players can too (JellyELEC's Sound view does):
+
+- `GET /api/now`: what the followed session is playing, and where.
+- `GET /api/track?item=<id>&source=<version id>&stream=<audio stream index>`:
+  what a track is (format, badges, whether it has objects), whatever session
+  is followed. `stream` is the stream's index as Jellyfin numbers them.
+- `GET /api/window?from=<seconds>&seconds=<up to 15>`: a stretch of sound:
+  `levels` (each speaker, its place and its level 25 times a second) and
+  `objects` (each object's place and level, many times a second). Add `item`,
+  `source` and `stream` as above to ask about a particular track.
+
 ## Building it yourself
 
 ```bash
@@ -90,7 +157,9 @@ cargo run --release
 ```
 
 Pushing to `main` builds `ghcr.io/<owner>/soundstage:latest`
-(`.github/workflows/docker.yaml`).
+(`.github/workflows/docker.yaml`). A tag such as `v0.4.0` also builds the
+version's image, and the downloads for each system, attached to its release
+with that version's notes from `CHANGELOG.md` (`.github/workflows/release.yaml`).
 
 ## Licence
 
