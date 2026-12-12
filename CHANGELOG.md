@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1
+- The page's clock jumped back and forth by several seconds on a real server, blanking the
+  view at each jump: Jellyfin's check-in time isn't always the time of the report just seen.
+  A check-in older than the last poll is no longer trusted (the middle of the poll is used
+  instead), so the position stays within a few tenths of a second whichever way the check-in
+  time is off, and exact when it's right.
+- A jump of the page's clock (now only for gaps over 1.5 seconds) keeps the sound already
+  fetched where it still covers the new position, so the view doesn't go blank.
+
 ## 0.4.0
 - Runs without Docker, on Linux (x86-64 and ARM), Windows and macOS: each
   release has a download for each, and the README says how to set it up and

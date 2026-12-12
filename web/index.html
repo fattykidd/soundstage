@@ -82,7 +82,7 @@
 
 const AHEAD_SECONDS = 8;        // how much is read at once
 const REFILL_BELOW = 4;         // read more when less than this is left
-const RESYNC_SECONDS = 0.75;    // a gap this big from the server's position is a seek
+const RESYNC_SECONDS = 1.5;     // a gap this big from the server's position is a seek
 const NUDGE = 0.3;              // smaller gaps are closed this much at each check, so nothing jumps
 const SYNC_STEP_MS = 25;
 const TRAIL_SECONDS = 0.9;
@@ -138,9 +138,11 @@ async function poll() {
     const predicted = position();
     const gap = now.position - predicted;
     if (key !== lastKey || Math.abs(gap) > RESYNC_SECONDS || now.paused !== clock.paused) {
-      // A new film, a seek, or a pause: jump straight there.
+      // A new film, a seek, or a pause: jump straight there. What's fetched is kept if it
+      // still covers the new position, so the view doesn't go blank.
       if (key !== lastKey) objectInfo = null;
-      if (key !== lastKey || Math.abs(gap) > RESYNC_SECONDS) windows = [];
+      const t = now.position - syncMs() / 1000;
+      if (key !== lastKey || !windows.some(w => t >= w.from && t < w.to)) windows = [];
       clock = { position: now.position, at: performance.now(), paused: now.paused };
       lastKey = key;
       describe();

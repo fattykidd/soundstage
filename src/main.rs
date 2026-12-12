@@ -30,6 +30,8 @@ use media::{AudioStream, Kind, TrackSource};
 const PAGE: &str = include_str!("../web/index.html");
 /// How often Jellyfin is asked what's playing.
 const POLL: Duration = Duration::from_secs(1);
+/// Allowance for Jellyfin's answer to arrive, on top of POLL.
+const REPORT_LATENCY: Duration = Duration::from_millis(500);
 /// The longest stretch read at once.
 const MAX_WINDOW_SECONDS: f64 = 15.0;
 
@@ -201,9 +203,17 @@ async fn follow(app: Arc<App>) {
                 let key = format!("{}:{:?}", playing.item_id, playing.audio_stream);
                 match current.as_mut() {
                     Some(shown) if shown.key == key => {
-                        shown
-                            .position
-                            .update(playing.position, playing.reported_at, playing.paused)
+                        // A report noticed now was made since the last poll. A check-in
+                        // time older than that isn't this report's own (Jellyfin's can lag):
+                        // the middle of the poll is the best guess then.
+                        let now = std::time::Instant::now();
+                        let oldest = now.checked_sub(POLL + REPORT_LATENCY).unwrap_or(now);
+                        let at = if playing.reported_at >= oldest {
+                            playing.reported_at
+                        } else {
+                            now.checked_sub(POLL / 2).unwrap_or(now)
+                        };
+                        shown.position.update(playing.position, at, playing.paused)
                     }
                     _ => {
                         *current = start(

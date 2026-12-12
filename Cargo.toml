@@ -1,6 +1,6 @@
 [package]
 name = "soundstage"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "A live view of a film's sound: Atmos objects and speaker levels, for what's playing in Jellyfin"
 license = "MIT AND LGPL-2.1-or-later"
