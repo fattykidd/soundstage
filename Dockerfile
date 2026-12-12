@@ -1,13 +1,13 @@
 # Soundstage: a live view of a film's sound, for the movie playing in Jellyfin.
 
-FROM rust:1-bookworm AS build
+FROM rust:1-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
 RUN cargo build --release --locked
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # ffmpeg decodes the sound to measure each channel; ffprobe reads what's in a file.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \

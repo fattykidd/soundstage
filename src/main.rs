@@ -230,15 +230,27 @@ async fn start(
             return None;
         }
     };
-    let chosen = stream
+    let mut chosen = stream
         .and_then(|i| info.audio.iter().find(|s| s.index == i))
         .or(info.audio.first())?
         .clone();
+    // Atmos is told by reading the track, not by ffprobe's profile (`media::has_objects`).
+    let (file, probed, duration) = (path.to_string(), chosen.clone(), info.duration);
+    let has_objects =
+        tokio::task::spawn_blocking(move || media::has_objects(&file, &probed, duration))
+            .await
+            .unwrap_or(false);
+    if has_objects && !chosen.profile.contains("Atmos") {
+        chosen.profile = match chosen.profile.as_str() {
+            "" => "Dolby Atmos".to_string(),
+            profile => format!("{profile} + Dolby Atmos"),
+        };
+    }
     Some(Current {
         key,
         title,
         path: path.to_string(),
-        has_objects: chosen.profile.contains("Atmos"),
+        has_objects,
         stream: chosen,
         position: Position::new(0.0, false),
         duration: info.duration,

@@ -114,12 +114,12 @@ pub struct ObjectSource {
 }
 
 /// Opens a file to read a stream's objects from: only Matroska files, and only
-/// TrueHD and Dolby Digital Plus tracks carry them.
+/// TrueHD and Dolby Digital Plus tracks can carry them.
 pub fn object_source(path: &str, stream: &AudioStream) -> Option<ObjectSource> {
     let is_matroska = [".mkv", ".mka", ".webm"]
         .iter()
         .any(|ext| path.to_lowercase().ends_with(ext));
-    if !is_matroska || !stream.profile.contains("Atmos") {
+    if !is_matroska || !matches!(stream.codec.as_str(), "truehd" | "eac3") {
         return None;
     }
     let mkv = Mkv::open(std::path::Path::new(path)).ok()?;
@@ -132,4 +132,22 @@ pub fn object_source(path: &str, stream: &AudioStream) -> Option<ObjectSource> {
         track: number,
         codec,
     })
+}
+
+/// Whether a stream carries Atmos objects, read from the track itself: a few
+/// seconds from a little way in. (Older ffprobes, such as Debian 12's ffmpeg 5.1,
+/// don't say "Atmos" in a TrueHD track's profile, so that can't be relied on.)
+pub fn has_objects(path: &str, stream: &AudioStream, duration: Option<f64>) -> bool {
+    let Some(mut source) = object_source(path, stream) else {
+        return false;
+    };
+    let from = duration.map_or(60.0, |d| (d / 2.0).min(60.0));
+    crate::objects::read_window(
+        &mut source.mkv,
+        source.track,
+        source.codec,
+        from,
+        from + 3.0,
+    )
+    .is_ok_and(|window| window.objects > 0)
 }
