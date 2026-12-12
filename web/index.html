@@ -29,6 +29,12 @@
   .badge.atmos { border-color: var(--blue); color: #bfe9f8; box-shadow: 0 0 12px rgba(0, 164, 220, 0.25); }
   .clock { font-variant-numeric: tabular-nums; color: var(--dim); text-align: right; white-space: nowrap; }
   .clock b { color: var(--text); font-weight: 500; font-size: 18px; }
+  .sync { margin-top: 10px; display: inline-flex; align-items: center; gap: 8px; pointer-events: auto;
+    font-size: 12px; color: var(--dim); }
+  .sync button { width: 26px; height: 26px; border-radius: 13px; border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.06); color: var(--text); font: inherit; font-size: 15px; cursor: pointer; }
+  .sync button:hover { background: rgba(255, 255, 255, 0.14); }
+  .sync span { min-width: 84px; text-align: center; font-variant-numeric: tabular-nums; }
   footer { position: fixed; left: 0; right: 0; bottom: 0; padding: 0 28px 22px; pointer-events: none; }
   .summary { color: var(--text); margin-bottom: 12px; min-height: 22px; }
   .summary span { color: var(--dim); }
@@ -55,7 +61,13 @@
     <div class="sub" id="format"></div>
     <div class="badges" id="badges"></div>
   </div>
-  <div class="clock"><b id="time">0:00:00</b><div id="state"></div></div>
+  <div class="clock"><b id="time">0:00:00</b><div id="state"></div>
+    <div class="sync" title="If the room view runs ahead of what you hear (your receiver takes a moment to process the sound), move it later">
+      <button id="earlier" aria-label="Show the sound earlier">−</button>
+      <span id="offset">Sync 0 ms</span>
+      <button id="later" aria-label="Show the sound later">+</button>
+    </div>
+  </div>
 </header>
 <footer>
   <div class="summary" id="summary"></div>
@@ -71,6 +83,8 @@
 const AHEAD_SECONDS = 8;        // how much is read at once
 const REFILL_BELOW = 4;         // read more when less than this is left
 const RESYNC_SECONDS = 0.75;    // a gap this big from the server's position is a seek
+const NUDGE = 0.3;              // smaller gaps are closed this much at each check, so nothing jumps
+const SYNC_STEP_MS = 25;
 const TRAIL_SECONDS = 0.9;
 
 let now = { playing: false };   // the latest /api/now
@@ -83,6 +97,34 @@ function position() {
   return clock.paused ? clock.position : clock.position + (performance.now() - clock.at) / 1000;
 }
 
+// The sync: how much later than the player the room is drawn, to match what's
+// heard through the receiver. It starts at the server's SOUNDSTAGE_OFFSET_MS,
+// and each browser keeps its own adjustment.
+let syncAdjustMs = 0;
+try { syncAdjustMs = Number(localStorage.getItem("soundstage.sync") || 0) || 0; } catch {}
+
+function syncMs() {
+  return (now.offset_ms || 0) + syncAdjustMs;
+}
+
+/** The moment of the film being heard now. */
+function heard() {
+  return position() - syncMs() / 1000;
+}
+
+function showSync() {
+  const ms = syncMs();
+  document.getElementById("offset").textContent = `Sync ${ms > 0 ? "+" : ""}${ms} ms`;
+}
+
+function adjustSync(step) {
+  syncAdjustMs += step;
+  try { localStorage.setItem("soundstage.sync", String(syncAdjustMs)); } catch {}
+  showSync();
+}
+document.getElementById("earlier").addEventListener("click", () => adjustSync(-SYNC_STEP_MS));
+document.getElementById("later").addEventListener("click", () => adjustSync(SYNC_STEP_MS));
+
 async function poll() {
   try {
     const response = await fetch("api/now", { cache: "no-store" });
@@ -94,20 +136,26 @@ async function poll() {
   if (now.playing) {
     const key = now.title + "|" + now.format;
     const predicted = position();
-    if (key !== lastKey || Math.abs(predicted - now.position) > RESYNC_SECONDS || now.paused !== clock.paused) {
+    const gap = now.position - predicted;
+    if (key !== lastKey || Math.abs(gap) > RESYNC_SECONDS || now.paused !== clock.paused) {
+      // A new film, a seek, or a pause: jump straight there.
       if (key !== lastKey) objectInfo = null;
-      if (key !== lastKey || Math.abs(predicted - now.position) > RESYNC_SECONDS) windows = [];
+      if (key !== lastKey || Math.abs(gap) > RESYNC_SECONDS) windows = [];
       clock = { position: now.position, at: performance.now(), paused: now.paused };
       lastKey = key;
       describe();
+    } else if (!now.paused && Math.abs(gap) > 0.01) {
+      // A small drift: closed gently, so the objects don't jump.
+      clock = { position: predicted + gap * NUDGE, at: performance.now(), paused: false };
     }
+    showSync();
     refill();
   }
 }
 
 async function refill() {
   if (fetching || !now.playing) return;
-  const t = position();
+  const t = Math.max(0, heard());
   const covered = windows.filter(w => w.to > t);
   const end = covered.length ? covered[covered.length - 1].to : t;
   if (end - t > REFILL_BELOW) return;
@@ -116,7 +164,7 @@ async function refill() {
     const response = await fetch(`api/window?from=${end.toFixed(3)}&seconds=${AHEAD_SECONDS}`, { cache: "no-store" });
     if (response.ok) {
       const w = await response.json();
-      windows = windows.filter(old => old.to > position() - 2).concat(w).sort((a, b) => a.from - b.from);
+      windows = windows.filter(old => old.to > heard() - 2).concat(w).sort((a, b) => a.from - b.from);
       if (w.levels) buildMeters(w.levels.speakers);
       // A stretch with nothing in it (past the end, or silence) keeps what's known.
       if (w.objects && w.objects.objects) objectInfo = { count: w.objects.objects, beds: w.objects.bed_channels };
@@ -398,8 +446,8 @@ function drawObject(p, trail, index) {
 function frame() {
   ctx.clearRect(0, 0, view.w, view.h);
   if (now.playing) {
-    const t = position();
-    if (now.demo && now.duration && t > now.duration) {
+    const t = heard();
+    if (now.demo && now.duration && position() > now.duration) {
       // The demo file loops: start again from its beginning.
       clock = { position: 0, at: performance.now(), paused: false };
       windows = [];
@@ -448,7 +496,7 @@ function frame() {
     } else {
       summary.innerHTML = `<span>Reading the sound…</span>`;
     }
-    document.getElementById("time").textContent = clockText(t);
+    document.getElementById("time").textContent = clockText(position());
     document.getElementById("state").textContent = now.paused ? "Paused" : (now.demo ? "Demo (looping)" : "Playing");
   }
   requestAnimationFrame(frame);

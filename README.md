@@ -24,7 +24,9 @@ disks a few seconds ahead of where the player is, and draws what's in it.
 1. It asks Jellyfin's sessions API, once a second, what's playing: the file,
    the audio track picked, and how far in it is. Between the player's reports
    (every 10 seconds from JellyELEC, and on every pause and seek) it carries
-   the position on by the clock.
+   the position on by the clock, counting from the moment of the report
+   (Jellyfin's `LastPlaybackCheckIn`), so it doesn't lag behind by up to a
+   second. The page closes small drifts gently and jumps only on a seek.
 2. The page asks for the next 8 seconds of sound whenever it has less than 4
    left. Soundstage then:
    - reads the track's Atmos metadata straight from the file (`objects.rs`):
@@ -64,6 +66,7 @@ at the same paths Jellyfin does.
 | `JELLYFIN_URL` | Jellyfin's address, such as `http://192.168.1.10:8096`. |
 | `JELLYFIN_API_KEY` | A key from Jellyfin's Dashboard › API Keys. |
 | `SOUNDSTAGE_FOLLOW` | Only follow sessions whose device or client name contains this, such as `JellyELEC`. Empty: the first movie or episode playing. |
+| `SOUNDSTAGE_OFFSET_MS` | How many milliseconds after the picture the sound is heard, through your receiver. The page starts from this; its Sync buttons fine-tune it per browser. |
 | `SOUNDSTAGE_PORT` | The page's port. 8098 by default. |
 | `SOUNDSTAGE_PATH_MAP` | When Jellyfin's paths differ from this container's: `jellyfin-prefix=here-prefix`, comma separated. |
 | `SOUNDSTAGE_DEMO_FILE` | A file to loop while nothing is playing, to try the page. |
@@ -75,8 +78,9 @@ at the same paths Jellyfin does.
   has heights but no objects. The IMAX layouts are worked out from testing, not
   a published specification, and the page says so. Auro-3D shows its channels.
 - **Channels:** any track ffmpeg can decode.
-- **Timing** follows Jellyfin's position reports, so it can drift a fraction of
-  a second between them. It's close enough to watch along, but not frame-exact.
+- **Timing** follows Jellyfin's position reports, counted from when each was
+  made. What's left is your receiver's processing time: the Sync buttons, or
+  `SOUNDSTAGE_OFFSET_MS`, move the view later to match what you hear.
 
 ## Building it yourself
 

@@ -3,10 +3,11 @@
 //!
 //! Jellyfin only hears where a player is when the player reports it (JellyELEC
 //! every 10 seconds, and on pause and seek), so between reports the position
-//! is carried forward by the clock (`Position`).
+//! is carried forward by the clock (`Position`), from the moment of the report
+//! (the session's `LastPlaybackCheckIn`) rather than the moment it was seen.
 
 use serde::Deserialize;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
@@ -28,6 +29,8 @@ pub struct NowPlaying {
     /// The audio stream's index among the file's streams.
     pub audio_stream: Option<usize>,
     pub position: f64,
+    /// When the player reported `position`.
+    pub reported_at: Instant,
     pub paused: bool,
     pub device: String,
 }
@@ -41,6 +44,8 @@ struct Session {
     client: String,
     now_playing_item: Option<Item>,
     play_state: Option<PlayState>,
+    /// When the player last reported its position.
+    last_playback_check_in: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +138,11 @@ impl Jellyfin {
                 .audio_stream_index
                 .and_then(|i| usize::try_from(i).ok()),
             position: state.position_ticks.unwrap_or(0) as f64 / TICKS_PER_SECOND,
+            reported_at: Instant::now()
+                .checked_sub(Duration::from_secs_f64(report_age(
+                    session.last_playback_check_in.as_deref(),
+                )))
+                .unwrap_or_else(Instant::now),
             paused: state.is_paused,
             device: session.device_name,
         }))
@@ -173,6 +183,18 @@ impl Jellyfin {
     }
 }
 
+/// How long ago a report was made, from its time as Jellyfin gives it
+/// ("2026-12-12T18:17:07.1085170Z"). Soundstage runs beside Jellyfin, on the same
+/// clock. 0 when it can't be told.
+fn report_age(check_in: Option<&str>) -> f64 {
+    const MOST_SECONDS: f64 = 30.0;
+    let Some(at) = check_in.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) else {
+        return 0.0;
+    };
+    let age = (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).as_seconds_f64();
+    age.clamp(0.0, MOST_SECONDS)
+}
+
 /// "Ready Player One", or "Andor · S1 E3 · Reckoning".
 fn title(item: &Item) -> String {
     match (
@@ -191,24 +213,26 @@ fn title(item: &Item) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct Position {
     reported: f64,
+    /// When the report was made.
     at: Instant,
     paused: bool,
 }
 
 impl Position {
-    pub fn new(reported: f64, paused: bool) -> Position {
+    /// A report of `reported` seconds, made at `at`.
+    pub fn new(reported: f64, at: Instant, paused: bool) -> Position {
         Position {
             reported,
-            at: Instant::now(),
+            at,
             paused,
         }
     }
 
-    /// Takes a new report: only a changed position or pause moves the anchor,
+    /// Takes the latest report: only a new position or pause moves the anchor,
     /// so the clock keeps running between reports.
-    pub fn update(&mut self, reported: f64, paused: bool) {
+    pub fn update(&mut self, reported: f64, at: Instant, paused: bool) {
         if reported != self.reported || paused != self.paused {
-            *self = Position::new(reported, paused);
+            *self = Position::new(reported, at, paused);
         }
     }
 
@@ -240,13 +264,32 @@ mod tests {
 
     #[test]
     fn the_position_runs_on_between_reports_and_stops_when_paused() {
-        let mut position = Position::new(100.0, false);
+        let mut position = Position::new(100.0, Instant::now(), false);
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(position.now() > 100.04);
         // The same report again doesn't move it back.
-        position.update(100.0, false);
+        position.update(100.0, Instant::now(), false);
         assert!(position.now() > 100.04);
-        position.update(120.0, true);
+        position.update(120.0, Instant::now(), true);
         assert_eq!(position.now(), 120.0);
+    }
+
+    #[test]
+    fn a_report_made_a_while_ago_counts_from_when_it_was_made() {
+        let four_seconds_ago = Instant::now() - Duration::from_secs(4);
+        let position = Position::new(100.0, four_seconds_ago, false);
+        assert!((position.now() - 104.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_report_s_age_comes_from_jellyfin_s_check_in_time() {
+        let two_seconds_ago = (chrono::Utc::now() - chrono::Duration::milliseconds(2000))
+            .format("%Y-%m-%dT%H:%M:%S%.6fZ")
+            .to_string();
+        assert!((report_age(Some(&two_seconds_ago)) - 2.0).abs() < 0.1);
+        // Jellyfin writes seven digits of fractions, and long ago is capped.
+        assert_eq!(report_age(Some("2026-12-12T18:17:07.1085170Z")), 30.0);
+        assert_eq!(report_age(Some("not a time")), 0.0);
+        assert_eq!(report_age(None), 0.0);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "soundstage"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A live view of a film's sound: Atmos objects and speaker levels, for what's playing in Jellyfin"
 license = "MIT AND LGPL-2.1-or-later"
@@ -17,3 +17,4 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 truehd = "=0.7.3"
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }

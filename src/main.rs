@@ -41,6 +41,10 @@ struct Config {
     path_map: Vec<(String, String)>,
     /// A file to loop when nothing is playing, to try the page without Jellyfin.
     demo_file: Option<String>,
+    /// How much later than the picture the room's sound is heard (the receiver's
+    /// processing), so the page can follow the sound, not the player: the
+    /// page's starting sync, which each viewer can then adjust.
+    offset_ms: i64,
 }
 
 impl Config {
@@ -67,6 +71,9 @@ impl Config {
             jellyfin,
             path_map,
             demo_file: var("SOUNDSTAGE_DEMO_FILE"),
+            offset_ms: var("SOUNDSTAGE_OFFSET_MS")
+                .and_then(|o| o.parse().ok())
+                .unwrap_or(0),
         }
     }
 
@@ -177,7 +184,9 @@ async fn follow(app: Arc<App>) {
                 let key = format!("{}:{:?}", playing.item_id, playing.audio_stream);
                 match current.as_mut() {
                     Some(shown) if shown.key == key => {
-                        shown.position.update(playing.position, playing.paused)
+                        shown
+                            .position
+                            .update(playing.position, playing.reported_at, playing.paused)
                     }
                     _ => {
                         *current = start(
@@ -190,7 +199,11 @@ async fn follow(app: Arc<App>) {
                         )
                         .await;
                         if let Some(shown) = current.as_mut() {
-                            shown.position = Position::new(playing.position, playing.paused);
+                            shown.position = Position::new(
+                                playing.position,
+                                playing.reported_at,
+                                playing.paused,
+                            );
                             tracing::info!(
                                 "Following {} on {}: {}",
                                 shown.title,
@@ -260,7 +273,7 @@ async fn start(
         path: path.to_string(),
         kind,
         stream: chosen,
-        position: Position::new(0.0, false),
+        position: Position::new(0.0, std::time::Instant::now(), false),
         duration: info.duration,
         demo,
     })
@@ -283,6 +296,8 @@ struct Now {
     paused: bool,
     duration: Option<f64>,
     demo: bool,
+    /// SOUNDSTAGE_OFFSET_MS: the page's starting sync.
+    offset_ms: i64,
 }
 
 async fn now(State(app): State<Arc<App>>) -> Json<Now> {
@@ -320,6 +335,7 @@ async fn now(State(app): State<Arc<App>>) -> Json<Now> {
             paused: c.position.paused(),
             duration: c.duration,
             demo: c.demo,
+            offset_ms: app.config.offset_ms,
         },
         None => Now {
             playing: false,
@@ -333,6 +349,7 @@ async fn now(State(app): State<Arc<App>>) -> Json<Now> {
             paused: false,
             duration: None,
             demo: false,
+            offset_ms: app.config.offset_ms,
         },
     })
 }
@@ -466,6 +483,7 @@ mod tests {
             jellyfin: None,
             path_map: vec![("/data/".into(), "/media/".into())],
             demo_file: None,
+            offset_ms: 0,
         };
         assert_eq!(
             config.local_path("/data/Movies1/A.mkv"),

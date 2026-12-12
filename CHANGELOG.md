@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+- Timing is counted from when the player made each report (Jellyfin's
+  `LastPlaybackCheckIn`), not from when Soundstage next asked: tested against a
+  player reporting every 10 seconds, it stays within a millisecond or two of
+  the true position, from the first second of a film. It used to lag by up to
+  a second, more at the start of a film.
+- The page closes small drifts gently, so objects never jump, and jumps only
+  on a seek or pause.
+- A Sync control on the page (and `SOUNDSTAGE_OFFSET_MS` for its starting
+  value) moves the view later to match what's heard through the receiver,
+  which takes a moment to process the sound. Each browser keeps its own.
+
 ## 0.2.0
 - DTS:X: its four heights lit by their real levels, and the objects of its IMAX
   Enhanced profiles drawn like Atmos's, read from the track's own lossless
