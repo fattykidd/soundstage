@@ -11,6 +11,8 @@ a film's sound objects live. Skrin is MIT licensed:
 - `src/objects.rs` is based on Skrin's `src-tauri/src/sound_objects.rs`: its
   reading of TrueHD and Dolby Digital Plus object metadata, kept close to the
   original.
+- `src/dts.rs` is based on Skrin's `src-tauri/src/dts_audio.rs`: its splitting
+  of DTS frames and its reading of DTS:X's heights and objects.
 
 > MIT License
 >
@@ -33,6 +35,25 @@ a film's sound objects live. Skrin is MIT licensed:
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
+
+## dca (harletty), LGPL
+
+DTS:X is read with `dca`, from [harletty-bridge](https://github.com/harletty/harletty-bridge)
+(`dca/`, commit 06c769e, 2026-11-27): a Rust port of FFmpeg's DTS decoder, with
+harletty's own reading of DTS:X's height and object data. It is licensed under
+the **GNU Lesser General Public License, version 2.1 or later**:
+`vendor/dca/LICENSE`, and `vendor/dca/NOTICE`, which names the FFmpeg files it
+was translated from and their authors. The LGPL's text is also in
+[`LICENSE.LGPL-2.1.txt`](LICENSE.LGPL-2.1.txt).
+
+It is included as source in `vendor/dca`, as Skrin includes it: unchanged, apart
+from leaving out its examples, tests, fuzzing and scripts, and the `[[example]]`
+entry in its `Cargo.toml`. Anyone can change it and build Soundstage with their
+own copy, as the LGPL asks. Soundstage's own code stays MIT.
+
+The layouts of DTS:X's IMAX Enhanced profiles (which feed is which object or
+height) were worked out by harletty against a collection of discs, not from a
+published specification. Soundstage says so on the page when it shows one.
 
 ## truehd (truehdd)
 

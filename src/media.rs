@@ -20,6 +20,31 @@ pub struct AudioStream {
     pub layout: String,
 }
 
+impl Kind {
+    /// The badges the page shows for a stream: "Dolby TrueHD Atmos", "7.1";
+    /// "DTS:X", "7.1.4+1", "DTS-HD MA"; "DTS-HD MA", "5.1".
+    pub fn badges(&self, stream: &AudioStream) -> Vec<String> {
+        match self {
+            Kind::DtsX { format, .. } => {
+                // "DTS:X 7.1.4+1 (DTS-HD MA)"
+                let (name, carrier) = format.split_once(" (").unwrap_or((format, ""));
+                let mut badges: Vec<String> = name.split(' ').map(str::to_string).collect();
+                if !carrier.is_empty() {
+                    badges.push(carrier.trim_end_matches(')').to_string());
+                }
+                badges
+            }
+            _ => {
+                let described = stream.describe();
+                match described.rsplit_once(' ') {
+                    Some((name, layout)) => vec![name.to_string(), layout.to_string()],
+                    None => vec![described],
+                }
+            }
+        }
+    }
+}
+
 impl AudioStream {
     /// "Dolby TrueHD Atmos 7.1", "DTS-HD MA 5.1": what the page shows.
     pub fn describe(&self) -> String {
@@ -106,48 +131,82 @@ pub async fn probe(ffprobe: &str, path: &str) -> std::io::Result<FileInfo> {
     Ok(FileInfo { audio, duration })
 }
 
-/// An open Matroska file and the track holding a stream's objects, if it has any.
-pub struct ObjectSource {
-    pub mkv: Mkv,
-    pub track: u64,
-    pub codec: Codec,
+/// What a stream holds beyond its channels, which decides how it's read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    /// Channels only: levels from ffmpeg (`levels.rs`).
+    Channels,
+    /// Dolby Atmos: objects from its metadata (`objects.rs`), levels from ffmpeg.
+    Atmos(Codec),
+    /// DTS:X: heights, objects and levels from its lossless decode (`dts.rs`).
+    DtsX {
+        /// "DTS:X 7.1.4 (DTS-HD MA)".
+        format: String,
+        /// Its layout carries objects, not only heights.
+        has_objects: bool,
+        experimental: bool,
+    },
 }
 
-/// Opens a file to read a stream's objects from: only Matroska files, and only
-/// TrueHD and Dolby Digital Plus tracks can carry them.
-pub fn object_source(path: &str, stream: &AudioStream) -> Option<ObjectSource> {
+/// An open Matroska file, and the track a stream is in.
+pub struct TrackSource {
+    pub mkv: Mkv,
+    pub track: u64,
+    /// Matroska's codec ID: "A_TRUEHD", "A_DTS"…
+    pub codec_id: String,
+}
+
+/// Opens the track a stream is in, for the streams read from the file itself:
+/// TrueHD, Dolby Digital Plus and DTS, in Matroska files.
+pub fn track_source(path: &str, stream: &AudioStream) -> Option<TrackSource> {
     let is_matroska = [".mkv", ".mka", ".webm"]
         .iter()
         .any(|ext| path.to_lowercase().ends_with(ext));
-    if !is_matroska || !matches!(stream.codec.as_str(), "truehd" | "eac3") {
+    if !is_matroska || !matches!(stream.codec.as_str(), "truehd" | "eac3" | "dts") {
         return None;
     }
     let mkv = Mkv::open(std::path::Path::new(path)).ok()?;
     // Matroska lists its tracks in the order ffmpeg numbers the streams.
     let track = mkv.tracks.get(stream.index)?;
-    let codec = Codec::of(&track.codec)?;
-    let number = track.number;
-    Some(ObjectSource {
+    let (track, codec_id) = (track.number, track.codec.clone());
+    Some(TrackSource {
         mkv,
-        track: number,
-        codec,
+        track,
+        codec_id,
     })
 }
 
-/// Whether a stream carries Atmos objects, read from the track itself: a few
-/// seconds from a little way in. (Older ffprobes, such as Debian 12's ffmpeg 5.1,
-/// don't say "Atmos" in a TrueHD track's profile, so that can't be relied on.)
-pub fn has_objects(path: &str, stream: &AudioStream, duration: Option<f64>) -> bool {
-    let Some(mut source) = object_source(path, stream) else {
-        return false;
+/// What a stream holds, read from the track itself: a few seconds from a
+/// little way in. (ffprobe's profile can't be relied on for this: Debian 12's
+/// ffmpeg 5.1, for one, doesn't say "Atmos" for a TrueHD track.)
+pub fn kind(path: &str, stream: &AudioStream, duration: Option<f64>) -> Kind {
+    let Some(mut source) = track_source(path, stream) else {
+        return Kind::Channels;
     };
     let from = duration.map_or(60.0, |d| (d / 2.0).min(60.0));
-    crate::objects::read_window(
-        &mut source.mkv,
-        source.track,
-        source.codec,
-        from,
-        from + 3.0,
-    )
-    .is_ok_and(|window| window.objects > 0)
+    if let Some(codec) = Codec::of(&source.codec_id) {
+        let objects =
+            crate::objects::read_window(&mut source.mkv, source.track, codec, from, from + 3.0);
+        return match objects {
+            Ok(window) if window.objects > 0 => Kind::Atmos(codec),
+            _ => Kind::Channels,
+        };
+    }
+    if source.codec_id == "A_DTS" {
+        let window = crate::dts::read_window(&mut source.mkv, source.track, from, 1.0);
+        if let Ok(crate::dts::DtsWindow {
+            format: Some(format),
+            has_objects,
+            experimental,
+            ..
+        }) = window
+        {
+            return Kind::DtsX {
+                format,
+                has_objects,
+                experimental,
+            };
+        }
+    }
+    Kind::Channels
 }

@@ -6,6 +6,7 @@
 //! (`objects.rs`), and every speaker of the track lit by how loud it is
 //! (`levels.rs`).
 
+mod dts;
 mod jellyfin;
 mod levels;
 mod media;
@@ -23,7 +24,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
 use jellyfin::{Jellyfin, Position};
-use media::{AudioStream, ObjectSource};
+use media::{AudioStream, Kind, TrackSource};
 
 const PAGE: &str = include_str!("../web/index.html");
 /// How often Jellyfin is asked what's playing.
@@ -87,7 +88,7 @@ struct Current {
     title: String,
     path: String,
     stream: AudioStream,
-    has_objects: bool,
+    kind: Kind,
     position: Position,
     duration: Option<f64>,
     /// The demo file, looping.
@@ -108,7 +109,7 @@ struct App {
     config: Config,
     current: RwLock<Option<Current>>,
     /// The file objects are read from, kept open between windows.
-    objects: Mutex<Option<(String, usize, Option<ObjectSource>)>>,
+    track: Mutex<Option<(String, usize, Option<TrackSource>)>>,
 }
 
 #[tokio::main]
@@ -132,7 +133,7 @@ async fn main() {
     let app = Arc::new(App {
         config,
         current: RwLock::new(None),
-        objects: Mutex::new(None),
+        track: Mutex::new(None),
     });
     tokio::spawn(follow(app.clone()));
 
@@ -242,13 +243,12 @@ async fn start(
         .and_then(|i| info.audio.iter().find(|s| s.index == i))
         .or(info.audio.first())?
         .clone();
-    // Atmos is told by reading the track, not by ffprobe's profile (`media::has_objects`).
+    // What the track holds is read from the track itself, not ffprobe's profile (`media::kind`).
     let (file, probed, duration) = (path.to_string(), chosen.clone(), info.duration);
-    let has_objects =
-        tokio::task::spawn_blocking(move || media::has_objects(&file, &probed, duration))
-            .await
-            .unwrap_or(false);
-    if has_objects && !chosen.profile.contains("Atmos") {
+    let kind = tokio::task::spawn_blocking(move || media::kind(&file, &probed, duration))
+        .await
+        .unwrap_or(Kind::Channels);
+    if matches!(kind, Kind::Atmos(_)) && !chosen.profile.contains("Atmos") {
         chosen.profile = match chosen.profile.as_str() {
             "" => "Dolby Atmos".to_string(),
             profile => format!("{profile} + Dolby Atmos"),
@@ -258,7 +258,7 @@ async fn start(
         key,
         title,
         path: path.to_string(),
-        has_objects,
+        kind,
         stream: chosen,
         position: Position::new(0.0, false),
         duration: info.duration,
@@ -271,7 +271,14 @@ struct Now {
     playing: bool,
     title: String,
     format: String,
+    /// The format in parts, for the page's badges; the first is the immersive format, if any.
+    badges: Vec<String>,
+    /// "atmos", "dtsx" or "channels".
+    kind: &'static str,
+    /// Whether objects can turn up: Atmos, and DTS:X's IMAX profiles.
     objects: bool,
+    /// The layout rests on testing rather than a published specification.
+    experimental: bool,
     position: f64,
     paused: bool,
     duration: Option<f64>,
@@ -284,8 +291,31 @@ async fn now(State(app): State<Arc<App>>) -> Json<Now> {
         Some(c) => Now {
             playing: true,
             title: c.title.clone(),
-            format: c.stream.describe(),
-            objects: c.has_objects,
+            format: match &c.kind {
+                Kind::DtsX { format, .. } => format.clone(),
+                _ => c.stream.describe(),
+            },
+            badges: c.kind.badges(&c.stream),
+            kind: match c.kind {
+                Kind::Atmos(_) => "atmos",
+                Kind::DtsX { .. } => "dtsx",
+                Kind::Channels => "channels",
+            },
+            objects: matches!(
+                c.kind,
+                Kind::Atmos(_)
+                    | Kind::DtsX {
+                        has_objects: true,
+                        ..
+                    }
+            ),
+            experimental: matches!(
+                c.kind,
+                Kind::DtsX {
+                    experimental: true,
+                    ..
+                }
+            ),
             position: c.position(),
             paused: c.position.paused(),
             duration: c.duration,
@@ -295,7 +325,10 @@ async fn now(State(app): State<Arc<App>>) -> Json<Now> {
             playing: false,
             title: String::new(),
             format: String::new(),
+            badges: Vec::new(),
+            kind: "channels",
             objects: false,
+            experimental: false,
             position: 0.0,
             paused: false,
             duration: None,
@@ -319,29 +352,26 @@ struct Window {
 }
 
 /// The sound of `from..from+seconds` of what's playing: channel levels, and
-/// objects for an Atmos track.
+/// objects for an Atmos or DTS:X track.
 async fn window(State(app): State<Arc<App>>, Query(query): Query<WindowQuery>) -> Response {
     let Some(current) = app.current.read().await.clone() else {
         return (StatusCode::NOT_FOUND, "Nothing is playing").into_response();
     };
     let from = query.from.max(0.0);
     let seconds = query.seconds.clamp(0.1, MAX_WINDOW_SECONDS);
-    let stream = &current.stream;
 
-    let levels = levels::read_window(
-        &app.config.ffmpeg,
-        &current.path,
-        stream.index,
-        &stream.layout,
-        stream.channels,
-        from,
-        seconds,
-    );
-    let objects = read_objects(&app, &current, from, seconds);
-    let (levels, objects) = tokio::join!(levels, objects);
-    let levels = levels
-        .map_err(|e| tracing::warn!("Couldn't measure {}: {e}", current.title))
-        .ok();
+    let (levels, objects) = match current.kind {
+        // DTS:X's heights only come out of its own decode, which measures every channel too.
+        Kind::DtsX { .. } => match read_dts(&app, &current, from, seconds).await {
+            Some(window) => (Some(window.levels), window.objects),
+            None => (None, None),
+        },
+        Kind::Atmos(codec) => tokio::join!(
+            read_levels(&app, &current, from, seconds),
+            read_atmos(&app, &current, codec, from, seconds)
+        ),
+        Kind::Channels => (read_levels(&app, &current, from, seconds).await, None),
+    };
     let mut response = Json(Window {
         from,
         to: from + seconds,
@@ -355,39 +385,72 @@ async fn window(State(app): State<Arc<App>>, Query(query): Query<WindowQuery>) -
     response
 }
 
-async fn read_objects(
+async fn read_levels(
     app: &App,
     current: &Current,
     from: f64,
     seconds: f64,
+) -> Option<levels::LevelWindow> {
+    let stream = &current.stream;
+    levels::read_window(
+        &app.config.ffmpeg,
+        &current.path,
+        stream.index,
+        &stream.layout,
+        stream.channels,
+        from,
+        seconds,
+    )
+    .await
+    .map_err(|e| tracing::warn!("Couldn't measure {}: {e}", current.title))
+    .ok()
+}
+
+async fn read_atmos(
+    app: &App,
+    current: &Current,
+    codec: objects::Codec,
+    from: f64,
+    seconds: f64,
 ) -> Option<objects::ObjectWindow> {
-    if !current.has_objects {
-        return None;
-    }
-    let mut open = app.objects.lock().await;
+    with_track(app, current, |source| {
+        objects::read_window(&mut source.mkv, source.track, codec, from, from + seconds)
+    })
+    .await
+    .map_err(|e| tracing::warn!("Couldn't read the objects of {}: {e}", current.title))
+    .ok()
+}
+
+async fn read_dts(app: &App, current: &Current, from: f64, seconds: f64) -> Option<dts::DtsWindow> {
+    with_track(app, current, |source| {
+        dts::read_window(&mut source.mkv, source.track, from, seconds)
+    })
+    .await
+    .map_err(|e| tracing::warn!("Couldn't decode {}: {e}", current.title))
+    .ok()
+}
+
+/// Runs `read` on the playing track, kept open between windows.
+async fn with_track<T>(
+    app: &App,
+    current: &Current,
+    read: impl FnOnce(&mut TrackSource) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut open = app.track.lock().await;
     let stale = open
         .as_ref()
         .is_none_or(|(path, index, _)| path != &current.path || *index != current.stream.index);
     if stale {
-        let source = media::object_source(&current.path, &current.stream);
+        let source = media::track_source(&current.path, &current.stream);
         *open = Some((current.path.clone(), current.stream.index, source));
     }
-    let (_, _, Some(source)) = open.as_mut()? else {
-        return None;
+    let Some((_, _, Some(source))) = open.as_mut() else {
+        return Err(std::io::Error::other(
+            "the track can't be read from the file",
+        ));
     };
-    // The reading is quick but blocking: done in place, as one window is read at a time.
-    let result = tokio::task::block_in_place(|| {
-        objects::read_window(
-            &mut source.mkv,
-            source.track,
-            source.codec,
-            from,
-            from + seconds,
-        )
-    });
-    result
-        .map_err(|e| tracing::warn!("Couldn't read the objects of {}: {e}", current.title))
-        .ok()
+    // The reading is blocking: done in place, as one window is read at a time.
+    tokio::task::block_in_place(|| read(source))
 }
 
 #[cfg(test)]

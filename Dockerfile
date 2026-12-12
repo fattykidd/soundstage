@@ -5,6 +5,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
+COPY vendor ./vendor
 RUN cargo build --release --locked
 
 FROM debian:trixie-slim

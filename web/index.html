@@ -166,25 +166,31 @@ let objectInfo = null;
 
 function describe() {
   document.getElementById("title").textContent = now.title;
-  document.getElementById("format").textContent = now.objects
-    ? "Objects from the track's Atmos metadata, speakers from its decoded sound"
-    : "Speakers from the track's decoded sound (this track has no objects)";
+  const sources = {
+    atmos: "Objects from the track's Atmos metadata, speakers from its decoded sound",
+    dtsx: now.objects
+      ? "Heights, objects and speakers from the track's DTS:X decode"
+      : "Speakers and heights from the track's DTS:X decode",
+    channels: "Speakers from the track's decoded sound (this track has no objects)",
+  };
+  let text = sources[now.kind] || sources.channels;
+  if (now.experimental) text += ". This DTS:X layout is worked out from testing, not a published specification";
+  document.getElementById("format").textContent = text;
   const badges = document.getElementById("badges");
   badges.innerHTML = "";
-  const parts = now.format.split(" ");
-  const layout = parts.pop();
-  const name = parts.join(" ");
-  for (const [text, atmos] of [[name, now.objects], [layout, false]]) {
-    if (!text) continue;
+  now.badges.forEach((badge, i) => {
     const el = document.createElement("span");
-    el.className = "badge" + (atmos ? " atmos" : "");
-    el.textContent = text;
+    el.className = "badge" + (i === 0 && now.kind !== "channels" ? " atmos" : "");
+    el.textContent = badge;
     badges.appendChild(el);
-  }
+  });
 }
 
-let meterEls = [];
+let meterEls = [];       // [speaker index, fill element], in the order shown
 let meterNames = "";
+// The order the meters are shown in: front to back, then overhead.
+const METER_ORDER = ["L", "R", "C", "LFE", "LFE2", "Lc", "Rc", "Lw", "Rw", "Ls", "Rs", "Lb", "Rb", "Cb",
+  "Lh", "Rh", "Ch", "Ltf", "Rtf", "Ctf", "Ltm", "Rtm", "Top", "Ltr", "Rtr", "Ctr"];
 
 function buildMeters(speakers) {
   const names = speakers.map(s => s.name).join(",");
@@ -192,12 +198,15 @@ function buildMeters(speakers) {
   meterNames = names;
   const box = document.getElementById("meters");
   box.innerHTML = "";
-  meterEls = speakers.map(s => {
+  const rank = name => { const i = METER_ORDER.indexOf(name); return i < 0 ? METER_ORDER.length : i; };
+  const order = speakers.map((s, i) => i).sort((a, b) => rank(speakers[a].name) - rank(speakers[b].name));
+  meterEls = order.map(i => {
+    const s = speakers[i];
     const meter = document.createElement("div");
-    meter.className = "meter" + (s.name === "LFE" ? " lfe" : "");
+    meter.className = "meter" + (s.name.startsWith("LFE") ? " lfe" : "");
     meter.innerHTML = `<div class="bar"><div class="fill"></div></div><div class="name">${s.name || "·"}</div>`;
     box.appendChild(meter);
-    return meter.querySelector(".fill");
+    return [i, meter.querySelector(".fill")];
   });
 }
 
@@ -316,6 +325,15 @@ function loudness(db) {
 
 function drawSpeaker([x, y, z], level, name, lfe) {
   const s = project(x, y, z);
+  // An overhead speaker: a faint line down to where it stands over the floor.
+  if (z > 0.5 && name) {
+    const ground = project(x, y, 0);
+    ctx.strokeStyle = "rgba(140, 170, 255, 0.16)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 5]);
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(ground.x, ground.y); ctx.stroke();
+    ctx.setLineDash([]);
+  }
   const size = 9 * s.scale;
   const glow = level == null ? 0 : loudness(level);
   if (glow > 0.02) {
@@ -392,8 +410,8 @@ function frame() {
     const w = windowAt(t);
     const speakers = w && w.levels ? w.levels.speakers : [];
     const levels = levelsAt(t);
-    speakers.forEach((sp, i) => drawSpeaker(sp.at, levels ? levels[i] : null, sp.name, sp.name === "LFE"));
-    meterEls.forEach((fill, i) => {
+    speakers.forEach((sp, i) => drawSpeaker(sp.at, levels ? levels[i] : null, sp.name, sp.name.startsWith("LFE")));
+    meterEls.forEach(([i, fill]) => {
       const glow = levels ? loudness(levels[i]) : 0;
       fill.style.height = `${(glow * 100).toFixed(1)}%`;
     });
@@ -419,11 +437,14 @@ function frame() {
       }
     }
     const summary = document.getElementById("summary");
+    const heights = speakers.filter(sp => sp.at[2] > 0.5).length;
+    const channelWords = `${speakers.length - heights} channels` + (heights ? ` and ${heights} overhead` : "");
     if (now.objects && objectInfo) {
-      const lfe = objectInfo.beds.length ? " and the LFE" : "";
-      summary.innerHTML = `${objectInfo.count} objects${lfe} <span>· ${sounding} sounding now · ${moving} moving</span>`;
+      const extra = now.kind === "atmos" ? (objectInfo.beds.length ? " and the LFE" : "") : `, ${channelWords}`;
+      const plural = objectInfo.count === 1 ? "object" : "objects";
+      summary.innerHTML = `${objectInfo.count} ${plural}${extra} <span>· ${sounding} sounding now · ${moving} moving</span>`;
     } else if (speakers.length) {
-      summary.innerHTML = `${speakers.length} channels <span>· lit by how loud each is</span>`;
+      summary.innerHTML = `${channelWords} <span>· lit by how loud each is</span>`;
     } else {
       summary.innerHTML = `<span>Reading the sound…</span>`;
     }

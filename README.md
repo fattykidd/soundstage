@@ -9,6 +9,8 @@ from behind your seat:
   you, behind you. Each has a short trail and a line down to the floor, so its
   height reads at a glance. Read from the track's own Atmos metadata (Dolby
   TrueHD and Dolby Digital Plus).
+- **DTS:X** heights, lit by their real levels, and the objects of its IMAX
+  Enhanced profiles, from the track's own lossless decode.
 - **Every speaker of the track**, lit by how loud it is, for any track: 2.0,
   5.1, 7.1, DTS-HD MA, TrueHD, Dolby Digital and the rest. An Atmos track's 7.1
   base lights up too, under its objects. Meters along the bottom show each
@@ -27,6 +29,9 @@ disks a few seconds ahead of where the player is, and draws what's in it.
    left. Soundstage then:
    - reads the track's Atmos metadata straight from the file (`objects.rs`):
      each object's position, many times a second. No sound is decoded for this.
+   - for DTS:X, decodes the track itself (`dts.rs`, with harletty's `dca`):
+     the only way to its heights and objects. Every channel's level comes from
+     the same decode.
    - decodes the sound with ffmpeg and measures each channel's level 25 times a
      second (`levels.rs`). The decoded sound is measured and thrown away.
 3. The page draws it all, smoothing objects between their updates.
@@ -65,8 +70,10 @@ at the same paths Jellyfin does.
 
 ## What it can and can't show
 
-- **Objects:** Dolby TrueHD Atmos and Dolby Digital Plus Atmos, in Matroska
-  files (`.mkv`). DTS:X and Auro-3D show their channels, not their objects.
+- **Objects:** Dolby TrueHD Atmos and Dolby Digital Plus Atmos, and DTS:X's
+  IMAX Enhanced profiles, in Matroska files (`.mkv`). Standard DTS:X (7.1.4)
+  has heights but no objects. The IMAX layouts are worked out from testing, not
+  a published specification, and the page says so. Auro-3D shows its channels.
 - **Channels:** any track ffmpeg can decode.
 - **Timing** follows Jellyfin's position reports, so it can drift a fraction of
   a second between them. It's close enough to watch along, but not frame-exact.
@@ -83,4 +90,6 @@ Pushing to `main` builds `ghcr.io/<owner>/soundstage:latest`
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE) and, for code from others, [NOTICE.md](NOTICE.md).
+Soundstage's own code is MIT ([LICENSE](LICENSE)). The DTS decoder in
+`vendor/dca` is LGPL-2.1-or-later. For it and the other code from others, see
+[NOTICE.md](NOTICE.md).
