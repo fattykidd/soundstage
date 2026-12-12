@@ -113,7 +113,15 @@ struct App {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt().with_target(false).init();
+    // The truehd parser notes every oddity it meets in a track's metadata (such
+    // as "drc_start_up_gain too large"), many times a second. They don't affect
+    // the objects, so only its errors are shown. RUST_LOG overrides this.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,truehd=error"));
+    tracing_subscriber::fmt()
+        .with_target(false)
+        .with_env_filter(filter)
+        .init();
     let config = Config::from_env();
     if config.jellyfin.is_none() && config.demo_file.is_none() {
         tracing::warn!(

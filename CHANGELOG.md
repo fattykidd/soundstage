@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+- The log filled with "drc_start_up_gain too large" warnings while an Atmos
+  movie played: the truehd parser noting harmless oddities in the track's
+  loudness metadata. Only its errors are logged now (`RUST_LOG` overrides).
+
 ## 0.1.1
 - Atmos tracks showed as having no objects on the server: Debian 12's ffprobe
   (ffmpeg 5.1) doesn't say "Atmos" in a TrueHD track's profile, and that's what
