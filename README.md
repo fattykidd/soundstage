@@ -125,6 +125,27 @@ for Linux (x86-64 and ARM, such as a Raspberry Pi or a NAS), Windows and macOS
 | `SOUNDSTAGE_DEMO_FILE` | A file to loop while nothing is playing, to try the page. |
 | `FFMPEG`, `FFPROBE` | Where ffmpeg and ffprobe are, when Soundstage can't find them. |
 
+## On an Unfolded Circle remote
+
+Firmware 2.14 and later can show web pages ("web views") on Remote Two and Remote 3.
+Soundstage has a layout for them: add `?remote` to its address.
+
+1. In the remote's web configurator, go to **Entities › Web views › Add web view**.
+   Name it Soundstage and give it the address, for example
+   `http://192.168.1.10:8098/?remote` (your server's address, and Soundstage's port).
+2. Put it where you want it: on a page, or as a **Web view** widget in an activity's
+   user interface (your film activity, so it's there while a film plays). A widget needs
+   at least 3 × 3 of the grid; a small one shows just the room. Tap it for full screen.
+
+On the remote:
+
+- **OK** (or a tap) switches between the room and big meters.
+- **Left** and **right** nudge the sync by 25 ms, as the page's Sync buttons do. The
+  remote keeps its own setting, apart from any browser's.
+- The page draws at most 30 frames a second, with shorter trails, to spare the
+  remote's battery. When the remote's display comes back on, the page catches up with
+  the film at once.
+
 ## What it can and can't show
 
 - **Objects:** Dolby TrueHD Atmos and Dolby Digital Plus Atmos, and DTS:X's

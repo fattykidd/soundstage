@@ -51,6 +51,35 @@
   .idle b { color: var(--text); font-size: 20px; font-weight: 500; }
   body.idle-on .idle { display: flex; }
   body.idle-on header, body.idle-on footer { display: none; }
+  .toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); padding: 8px 16px;
+    border-radius: 18px; background: rgba(16, 20, 32, 0.92); border: 1px solid var(--line);
+    font-variant-numeric: tabular-nums; opacity: 0; transition: opacity 0.25s; pointer-events: none; }
+  .toast.on { opacity: 1; }
+
+  /* The remote's web view (?remote): a small portrait touch screen. The room fills it, the
+     meters are a view of their own (OK or a tap), and the sync is nudged with left and right. */
+  body.remote { font-size: 14px; }
+  body.remote header { flex-direction: column; gap: 0; padding: 14px 16px 0; }
+  body.remote .title { font-size: 17px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  body.remote .sub, body.remote .clock { display: none; }
+  body.remote .badges { margin-top: 8px; gap: 6px; }
+  body.remote .badge { font-size: 11px; padding: 0 7px; }
+  body.remote footer { padding: 0 16px 14px; text-align: center; }
+  body.remote .summary { margin-bottom: 0; font-size: 13px; }
+  body.remote .meters { display: none; }
+  body.remote.meters-view canvas { visibility: hidden; }
+  body.remote.meters-view .meters { display: flex; position: fixed; left: 12px; right: 12px; top: var(--header, 90px);
+    bottom: 48px; height: auto; flex-wrap: wrap; justify-content: center; align-content: center; gap: 14px 10px; }
+  body.remote.meters-view .meter { width: 46px; height: min(42%, 260px); }
+  body.remote.meters-view .meter .bar { width: 16px; height: auto; flex: 1; border-radius: 8px; }
+  body.remote.meters-view .meter .fill { border-radius: 8px; }
+  body.remote.meters-view .meter .name { font-size: 13px; }
+  body.remote .idle b { font-size: 17px; }
+  body.remote .idle div { font-size: 13px; padding: 0 24px; }
+  /* Small, as an activity's widget: just the room and the badges. */
+  body.remote.small header { padding: 8px 10px 0; }
+  body.remote.small .title, body.remote.small footer { display: none; }
+  body.remote.small .badges { margin-top: 0; }
 </style>
 </head>
 <body class="idle-on">
@@ -73,10 +102,17 @@
   <div class="summary" id="summary"></div>
   <div class="meters" id="meters"></div>
 </footer>
+<div class="toast" id="toast"></div>
 <div class="idle"><b>Nothing playing</b><div>Start a movie or episode in Jellyfin and it shows here.</div></div>
 
 <script>
 "use strict";
+
+// On the remote's web view (?remote): its own layout, a lighter drawing, and its buttons.
+const REMOTE = new URLSearchParams(location.search).has("remote");
+if (REMOTE) document.body.classList.add("remote");
+const FRAMES_PER_SECOND = REMOTE ? 30 : 0;   // 0: as often as the browser draws
+const TRAIL_STEPS = REMOTE ? 3 : 8;
 
 // ---- What's playing, and the sound ahead of it -------------------------------------
 
@@ -121,7 +157,43 @@ function adjustSync(step) {
   syncAdjustMs += step;
   try { localStorage.setItem("soundstage.sync", String(syncAdjustMs)); } catch {}
   showSync();
+  const ms = syncMs();
+  toast(`Sync ${ms > 0 ? "+" : ""}${ms} ms`);
 }
+
+let toastTimer = 0;
+function toast(text) {
+  const el = document.getElementById("toast");
+  el.textContent = text;
+  el.classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("on"), 1400);
+}
+
+// The meters, as a view of their own on the remote.
+function toggleMeters() {
+  if (!REMOTE) return;
+  document.body.classList.toggle("meters-view");
+  fit();
+}
+
+// The remote's buttons reach the page as keys: OK is Enter, the D-pad the arrows.
+document.addEventListener("keydown", event => {
+  if (event.key === "ArrowLeft") adjustSync(-SYNC_STEP_MS);
+  else if (event.key === "ArrowRight") adjustSync(SYNC_STEP_MS);
+  else if (event.key === "Enter") toggleMeters();
+  else return;
+  event.preventDefault();
+});
+document.addEventListener("click", event => {
+  if (!event.target.closest("button")) toggleMeters();
+});
+
+// The remote pauses the page while its display is off, and doesn't reload it on waking:
+// catch up with the player at once, rather than at the next check.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") poll();
+});
 document.getElementById("earlier").addEventListener("click", () => adjustSync(-SYNC_STEP_MS));
 document.getElementById("later").addEventListener("click", () => adjustSync(SYNC_STEP_MS));
 
@@ -226,6 +298,7 @@ function describe() {
   let text = sources[now.kind] || sources.channels;
   if (now.experimental) text += ". This DTS:X layout is worked out from testing, not a published specification";
   document.getElementById("format").textContent = text;
+  requestAnimationFrame(fit);  // the words above may now take more or less room
   const badges = document.getElementById("badges");
   badges.innerHTML = "";
   now.badges.forEach((badge, i) => {
@@ -281,6 +354,8 @@ let view = { w: 0, h: 0, scale: 1 };
 
 function resize() {
   const ratio = window.devicePixelRatio || 1;
+  // An activity's widget is a small box: just the room and the badges.
+  document.body.classList.toggle("small", REMOTE && Math.min(window.innerWidth, window.innerHeight) < 360);
   view.w = canvas.clientWidth;
   view.h = canvas.clientHeight;
   canvas.width = view.w * ratio;
@@ -296,8 +371,9 @@ function raw(x, y, z) {
   const px = x * ROOM.width / 2;
   const py = (y + 1) / 2 * ROOM.depth;        // 0 at the back wall, ROOM.depth at the screen
   const pz = z * ROOM.height;
-  const cam = { y: -3.6, z: 3.0 };
-  const tilt = 0.6;                           // looking down, radians
+  // On the remote's tall screen, from higher and looking further down, so the room fills it.
+  const cam = REMOTE && view.h > view.w * 1.2 ? { y: -1.6, z: 5.0 } : { y: -3.6, z: 3.0 };
+  const tilt = REMOTE && view.h > view.w * 1.2 ? 1.15 : 0.6;   // looking down, radians
   const dy = py - cam.y, dz = pz - cam.z;
   const depth = dy * Math.cos(tilt) - dz * Math.sin(tilt);
   const up = dy * Math.sin(tilt) + dz * Math.cos(tilt);
@@ -310,7 +386,12 @@ function fit() {
   for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [0, 1]) corners.push(raw(x, y, z));
   const left = Math.min(...corners.map(c => c.x)), right = Math.max(...corners.map(c => c.x));
   const top = Math.min(...corners.map(c => c.y)), bottom = Math.max(...corners.map(c => c.y));
-  const area = { top: 120, bottom: view.h - 170, left: 40, right: view.w - 40 };
+  // Between the words above and below, as they're laid out now.
+  const header = document.querySelector("header").offsetHeight;
+  const footer = document.querySelector("footer").offsetHeight;
+  document.body.style.setProperty("--header", `${header + 8}px`);
+  const margin = REMOTE ? 14 : 40;
+  const area = { top: header + (REMOTE ? 18 : 10), bottom: view.h - footer - (REMOTE ? 22 : 16), left: margin, right: view.w - margin };
   view.scale = Math.min((area.right - area.left) / (right - left), (area.bottom - area.top) / (bottom - top));
   view.offsetX = (area.left + area.right) / 2 - (left + right) / 2 * view.scale;
   view.offsetY = (area.top + area.bottom) / 2 - (top + bottom) / 2 * view.scale;
@@ -445,7 +526,14 @@ function drawObject(p, trail, index) {
 
 // ---- Each frame ------------------------------------------------------------------------
 
-function frame() {
+let lastFrame = 0;
+
+function frame(time) {
+  requestAnimationFrame(frame);
+  if (FRAMES_PER_SECOND && time - lastFrame < 1000 / FRAMES_PER_SECOND - 2) return;
+  // A long gap: the page was hidden (the remote's display was off). Catch up first.
+  if (lastFrame && time - lastFrame > 2000) poll();
+  lastFrame = time;
   ctx.clearRect(0, 0, view.w, view.h);
   if (now.playing) {
     const t = heard();
@@ -454,13 +542,17 @@ function frame() {
       clock = { position: 0, at: performance.now(), paused: false };
       windows = [];
     }
-    drawRoom();
-    for (const at of REFERENCE) drawSpeaker(at, null, "", false);
+    // Only the meters show in the remote's meters view.
+    const drawing = !document.body.classList.contains("meters-view");
+    if (drawing) {
+      drawRoom();
+      for (const at of REFERENCE) drawSpeaker(at, null, "", false);
+    }
 
     const w = windowAt(t);
     const speakers = w && w.levels ? w.levels.speakers : [];
     const levels = levelsAt(t);
-    speakers.forEach((sp, i) => drawSpeaker(sp.at, levels ? levels[i] : null, sp.name, sp.name.startsWith("LFE")));
+    if (drawing) speakers.forEach((sp, i) => drawSpeaker(sp.at, levels ? levels[i] : null, sp.name, sp.name.startsWith("LFE")));
     meterEls.forEach(([i, fill]) => {
       const glow = levels ? loudness(levels[i]) : 0;
       fill.style.height = `${(glow * 100).toFixed(1)}%`;
@@ -473,8 +565,8 @@ function frame() {
       const order = objects.p.map((p, i) => [p, i]).filter(([p]) => p).sort((a, b) => b[0][1] - a[0][1]);
       for (const [p, i] of order) {
         const trail = [];
-        for (let k = 1; k <= 8; k++) {
-          const back = objectsAt(t - k * TRAIL_SECONDS / 8);
+        for (let k = 1; k <= TRAIL_STEPS; k++) {
+          const back = objectsAt(t - k * TRAIL_SECONDS / TRAIL_STEPS);
           const q = back && back.p[i];
           if (!q) break;
           trail.push([q[0], q[1], q[2]]);
@@ -483,7 +575,7 @@ function frame() {
         const was = earlier && earlier.p[i];
         if (was && Math.hypot(was[0] - p[0], was[1] - p[1], was[2] - p[2]) > 0.02) moving++;
         sounding++;
-        drawObject(p, [[p[0], p[1], p[2]], ...trail], i);
+        if (drawing) drawObject(p, [[p[0], p[1], p[2]], ...trail], i);
       }
     }
     const summary = document.getElementById("summary");
@@ -501,7 +593,6 @@ function frame() {
     document.getElementById("time").textContent = clockText(position());
     document.getElementById("state").textContent = now.paused ? "Paused" : (now.demo ? "Demo (looping)" : "Playing");
   }
-  requestAnimationFrame(frame);
 }
 
 poll();

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+- A layout for Unfolded Circle remotes' web views (firmware 2.14 and later): add
+  `?remote` to the address. The room fills the remote's tall screen, seen from higher
+  up; OK or a tap switches to big meters; left and right nudge the sync. It draws at
+  most 30 frames a second with shorter trails, and catches up with the film as soon as
+  the remote's display comes back on. As a small activity widget it shows just the room.
+- The room fits between the words above and below it as they're laid out, rather than
+  fixed margins.
+
 ## 0.4.1
 - The page's clock jumped back and forth by several seconds on a real server, blanking the
   view at each jump: Jellyfin's check-in time isn't always the time of the report just seen.
