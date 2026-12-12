@@ -1,0 +1,15 @@
+# Soundstage, next to Jellyfin. Copy the movie and TV folders from Jellyfin's own
+# compose file into `volumes:` below, with the same paths on both sides of the
+# colon, so the paths Jellyfin reports are found here too. `:ro` keeps them
+# read-only: Soundstage only ever reads.
+services:
+  soundstage:
+    image: ghcr.io/fattykidd/soundstage:latest
+    container_name: soundstage
+    restart: unless-stopped
+    network_mode: host
+    env_file: .env
+    volumes:
+      - /mnt/Movies1:/data/Movies1:ro
+      # - /mnt/Movies2:/data/Movies2:ro
+      # …the rest of Jellyfin's media folders

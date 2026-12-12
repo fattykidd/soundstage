@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Soundstage</title>
+<style>
+  :root {
+    --bg: #07090f;
+    --panel: rgba(16, 20, 32, 0.72);
+    --line: rgba(255, 255, 255, 0.08);
+    --text: #eef0f6;
+    --dim: #8d90a0;
+    --purple: #aa5cc3;
+    --blue: #00a4dc;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 15px/1.45 Inter, "Segoe UI", system-ui, -apple-system, sans-serif; overflow: hidden; }
+  body { background: radial-gradient(120% 90% at 50% 0%, #121a2e 0%, var(--bg) 62%); }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  header { position: fixed; top: 0; left: 0; right: 0; display: flex; align-items: flex-start;
+    justify-content: space-between; gap: 24px; padding: 22px 28px; pointer-events: none; }
+  .title { font-size: 22px; font-weight: 600; letter-spacing: 0.2px; }
+  .sub { color: var(--dim); margin-top: 2px; }
+  .badges { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .badge { border: 1.5px solid rgba(242, 242, 245, 0.55); border-radius: 7px; padding: 1px 9px;
+    font-size: 12px; font-weight: 600; letter-spacing: 0.6px; text-transform: uppercase; }
+  .badge.atmos { border-color: var(--blue); color: #bfe9f8; box-shadow: 0 0 12px rgba(0, 164, 220, 0.25); }
+  .clock { font-variant-numeric: tabular-nums; color: var(--dim); text-align: right; white-space: nowrap; }
+  .clock b { color: var(--text); font-weight: 500; font-size: 18px; }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; padding: 0 28px 22px; pointer-events: none; }
+  .summary { color: var(--text); margin-bottom: 12px; min-height: 22px; }
+  .summary span { color: var(--dim); }
+  .meters { display: flex; gap: 10px; align-items: flex-end; height: 84px; }
+  .meter { width: 34px; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .meter .bar { width: 10px; height: 60px; border-radius: 5px; background: rgba(255, 255, 255, 0.07);
+    position: relative; overflow: hidden; }
+  .meter .fill { position: absolute; left: 0; right: 0; bottom: 0; border-radius: 5px;
+    background: linear-gradient(to top, #0a6f96, var(--blue) 70%, #8be0ff); }
+  .meter.lfe .fill { background: linear-gradient(to top, #6a2f80, var(--purple) 70%, #e3b6f0); }
+  .meter .name { font-size: 11px; color: var(--dim); letter-spacing: 0.4px; }
+  .idle { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    flex-direction: column; gap: 6px; color: var(--dim); text-align: center; }
+  .idle b { color: var(--text); font-size: 20px; font-weight: 500; }
+  body.idle-on .idle { display: flex; }
+  body.idle-on header, body.idle-on footer { display: none; }
+</style>
+</head>
+<body class="idle-on">
+<canvas id="room"></canvas>
+<header>
+  <div>
+    <div class="title" id="title"></div>
+    <div class="sub" id="format"></div>
+    <div class="badges" id="badges"></div>
+  </div>
+  <div class="clock"><b id="time">0:00:00</b><div id="state"></div></div>
+</header>
+<footer>
+  <div class="summary" id="summary"></div>
+  <div class="meters" id="meters"></div>
+</footer>
+<div class="idle"><b>Nothing playing</b><div>Start a movie or episode in Jellyfin and it shows here.</div></div>
+
+<script>
+"use strict";
+
+// ---- What's playing, and the sound ahead of it -------------------------------------
+
+const AHEAD_SECONDS = 8;        // how much is read at once
+const REFILL_BELOW = 4;         // read more when less than this is left
+const RESYNC_SECONDS = 0.75;    // a gap this big from the server's position is a seek
+const TRAIL_SECONDS = 0.9;
+
+let now = { playing: false };   // the latest /api/now
+let clock = { position: 0, at: performance.now(), paused: true };
+let windows = [];               // fetched stretches, in time order
+let fetching = false;
+let lastKey = "";
+
+function position() {
+  return clock.paused ? clock.position : clock.position + (performance.now() - clock.at) / 1000;
+}
+
+async function poll() {
+  try {
+    const response = await fetch("api/now", { cache: "no-store" });
+    now = await response.json();
+  } catch {
+    now = { playing: false };
+  }
+  document.body.classList.toggle("idle-on", !now.playing);
+  if (now.playing) {
+    const key = now.title + "|" + now.format;
+    const predicted = position();
+    if (key !== lastKey || Math.abs(predicted - now.position) > RESYNC_SECONDS || now.paused !== clock.paused) {
+      if (key !== lastKey) objectInfo = null;
+      if (key !== lastKey || Math.abs(predicted - now.position) > RESYNC_SECONDS) windows = [];
+      clock = { position: now.position, at: performance.now(), paused: now.paused };
+      lastKey = key;
+      describe();
+    }
+    refill();
+  }
+}
+
+async function refill() {
+  if (fetching || !now.playing) return;
+  const t = position();
+  const covered = windows.filter(w => w.to > t);
+  const end = covered.length ? covered[covered.length - 1].to : t;
+  if (end - t > REFILL_BELOW) return;
+  fetching = true;
+  try {
+    const response = await fetch(`api/window?from=${end.toFixed(3)}&seconds=${AHEAD_SECONDS}`, { cache: "no-store" });
+    if (response.ok) {
+      const w = await response.json();
+      windows = windows.filter(old => old.to > position() - 2).concat(w).sort((a, b) => a.from - b.from);
+      if (w.levels) buildMeters(w.levels.speakers);
+      // A stretch with nothing in it (past the end, or silence) keeps what's known.
+      if (w.objects && w.objects.objects) objectInfo = { count: w.objects.objects, beds: w.objects.bed_channels };
+    }
+  } finally {
+    fetching = false;
+  }
+}
+
+function windowAt(t) {
+  return windows.find(w => t >= w.from && t < w.to);
+}
+
+/** Each speaker's level in dB at time t, or null. */
+function levelsAt(t) {
+  const w = windowAt(t);
+  if (!w || !w.levels) return null;
+  const i = Math.floor((t - w.from) * w.levels.rate);
+  return w.levels.levels[Math.min(Math.max(i, 0), w.levels.levels.length - 1)] || null;
+}
+
+/** Each object's [x, y, z, gain] at time t (null when silent), between the moments around t. */
+function objectsAt(t) {
+  const w = windowAt(t);
+  if (!w || !w.objects || !w.objects.moments.length) return null;
+  const moments = w.objects.moments;
+  let lo = 0, hi = moments.length - 1;
+  if (t <= moments[0].t) return { p: moments[0].p, b: moments[0].b };
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (moments[mid].t <= t) lo = mid; else hi = mid;
+  }
+  const a = moments[lo], b = moments[hi];
+  if (t >= b.t) return { p: b.p, b: b.b };
+  const f = (t - a.t) / Math.max(b.t - a.t, 1e-6);
+  const p = a.p.map((pa, k) => {
+    const pb = b.p[k];
+    if (!pa || !pb) return pa;
+    return pa.map((v, j) => v + (pb[j] - v) * f);
+  });
+  return { p, b: a.b };
+}
+
+// ---- The words around the picture ------------------------------------------------
+
+let objectInfo = null;
+
+function describe() {
+  document.getElementById("title").textContent = now.title;
+  document.getElementById("format").textContent = now.objects
+    ? "Objects from the track's Atmos metadata, speakers from its decoded sound"
+    : "Speakers from the track's decoded sound (this track has no objects)";
+  const badges = document.getElementById("badges");
+  badges.innerHTML = "";
+  const parts = now.format.split(" ");
+  const layout = parts.pop();
+  const name = parts.join(" ");
+  for (const [text, atmos] of [[name, now.objects], [layout, false]]) {
+    if (!text) continue;
+    const el = document.createElement("span");
+    el.className = "badge" + (atmos ? " atmos" : "");
+    el.textContent = text;
+    badges.appendChild(el);
+  }
+}
+
+let meterEls = [];
+let meterNames = "";
+
+function buildMeters(speakers) {
+  const names = speakers.map(s => s.name).join(",");
+  if (names === meterNames) return;
+  meterNames = names;
+  const box = document.getElementById("meters");
+  box.innerHTML = "";
+  meterEls = speakers.map(s => {
+    const meter = document.createElement("div");
+    meter.className = "meter" + (s.name === "LFE" ? " lfe" : "");
+    meter.innerHTML = `<div class="bar"><div class="fill"></div></div><div class="name">${s.name || "·"}</div>`;
+    box.appendChild(meter);
+    return meter.querySelector(".fill");
+  });
+}
+
+function clockText(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
+// ---- The room ------------------------------------------------------------------------
+
+const canvas = document.getElementById("room");
+const ctx = canvas.getContext("2d");
+// The room: x -1 (left) … 1, y -1 (back) … 1 (screen), z 0 (ear height) … 1 (ceiling).
+const ROOM = { width: 2.0, depth: 2.5, height: 1.05 };
+// A 7.1.4 room's speakers, drawn faintly for scale.
+const REFERENCE = [
+  [-1, 1, 0], [1, 1, 0], [0, 1, 0], [-1, 0, 0], [1, 0, 0], [-0.6, -1, 0], [0.6, -1, 0],
+  [-0.6, 0.45, 1], [0.6, 0.45, 1], [-0.6, -0.45, 1], [0.6, -0.45, 1],
+];
+
+let view = { w: 0, h: 0, scale: 1 };
+
+function resize() {
+  const ratio = window.devicePixelRatio || 1;
+  view.w = canvas.clientWidth;
+  view.h = canvas.clientHeight;
+  canvas.width = view.w * ratio;
+  canvas.height = view.h * ratio;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  fit();
+}
+window.addEventListener("resize", resize);
+resize();
+
+/** A room point seen from behind and above the seat, before fitting to the window. */
+function raw(x, y, z) {
+  const px = x * ROOM.width / 2;
+  const py = (y + 1) / 2 * ROOM.depth;        // 0 at the back wall, ROOM.depth at the screen
+  const pz = z * ROOM.height;
+  const cam = { y: -3.6, z: 3.0 };
+  const tilt = 0.6;                           // looking down, radians
+  const dy = py - cam.y, dz = pz - cam.z;
+  const depth = dy * Math.cos(tilt) - dz * Math.sin(tilt);
+  const up = dy * Math.sin(tilt) + dz * Math.cos(tilt);
+  return { x: px / depth, y: -up / depth, depth };
+}
+
+/** Fits the whole room between the header and the meters, keeping its shape. */
+function fit() {
+  const corners = [];
+  for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [0, 1]) corners.push(raw(x, y, z));
+  const left = Math.min(...corners.map(c => c.x)), right = Math.max(...corners.map(c => c.x));
+  const top = Math.min(...corners.map(c => c.y)), bottom = Math.max(...corners.map(c => c.y));
+  const area = { top: 120, bottom: view.h - 170, left: 40, right: view.w - 40 };
+  view.scale = Math.min((area.right - area.left) / (right - left), (area.bottom - area.top) / (bottom - top));
+  view.offsetX = (area.left + area.right) / 2 - (left + right) / 2 * view.scale;
+  view.offsetY = (area.top + area.bottom) / 2 - (top + bottom) / 2 * view.scale;
+  view.middleDepth = raw(0, 0, 0.5).depth;
+  // Bigger windows draw bigger dots and speakers.
+  view.size = Math.max(0.8, Math.min(1.6, Math.min(view.w, view.h) / 800));
+}
+
+/** A room point on screen, with how much nearer (above 1) or farther it is than the room's middle. */
+function project(x, y, z) {
+  const r = raw(x, y, z);
+  // Sizes shrink with distance, but gently, so the front of the room stays readable.
+  return { x: view.offsetX + r.x * view.scale, y: view.offsetY + r.y * view.scale, scale: Math.sqrt(view.middleDepth / r.depth) * view.size };
+}
+
+function line(points, style, width = 1) {
+  ctx.beginPath();
+  points.forEach(([x, y, z], i) => {
+    const s = project(x, y, z);
+    i ? ctx.lineTo(s.x, s.y) : ctx.moveTo(s.x, s.y);
+  });
+  ctx.strokeStyle = style;
+  ctx.lineWidth = width;
+  ctx.stroke();
+}
+
+function drawRoom() {
+  // The floor: a faint grid.
+  for (let i = -4; i <= 4; i++) {
+    line([[i / 4, -1, 0], [i / 4, 1, 0]], "rgba(140, 170, 255, 0.06)");
+    line([[-1, i / 4, 0], [1, i / 4, 0]], "rgba(140, 170, 255, 0.06)");
+  }
+  // Walls and ceiling.
+  const floor = [[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0], [-1, -1, 0]];
+  const ceiling = floor.map(([x, y]) => [x, y, 1]);
+  line(floor, "rgba(170, 190, 255, 0.22)", 1.2);
+  line(ceiling, "rgba(170, 190, 255, 0.08)");
+  for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) line([[x, y, 0], [x, y, 1]], "rgba(170, 190, 255, 0.08)");
+  // The screen, on the front wall.
+  const screen = [[-0.62, 1, 0.12], [0.62, 1, 0.12], [0.62, 1, 0.78], [-0.62, 1, 0.78]];
+  ctx.beginPath();
+  screen.forEach(([x, y, z], i) => { const s = project(x, y, z); i ? ctx.lineTo(s.x, s.y) : ctx.moveTo(s.x, s.y); });
+  ctx.closePath();
+  ctx.fillStyle = "rgba(160, 190, 255, 0.05)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(190, 210, 255, 0.28)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  // The seat.
+  const seat = project(0, -0.25, 0);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.10)";
+  ctx.beginPath();
+  ctx.ellipse(seat.x, seat.y, 34 * seat.scale, 11 * seat.scale, 0, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+/** A level in dB as 0 (quiet) … 1 (loud). A film's sound mostly sits between
+ *  about -56 and -20 dB below full scale (dialogue near -35), so that's the range shown. */
+function loudness(db) {
+  return Math.max(0, Math.min(1, (db + 56) / 36));
+}
+
+function drawSpeaker([x, y, z], level, name, lfe) {
+  const s = project(x, y, z);
+  const size = 9 * s.scale;
+  const glow = level == null ? 0 : loudness(level);
+  if (glow > 0.02) {
+    const colour = lfe ? "170, 92, 195" : "0, 164, 220";
+    const radius = size * (2 + glow * 7);
+    const gradient = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, radius);
+    gradient.addColorStop(0, `rgba(${colour}, ${0.75 * glow})`);
+    gradient.addColorStop(1, `rgba(${colour}, 0)`);
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = level == null ? "rgba(255, 255, 255, 0.10)" : `rgba(230, 240, 255, ${0.22 + glow * 0.7})`;
+  ctx.fillRect(s.x - size / 2, s.y - size / 2, size, size);
+  if (name) {
+    ctx.fillStyle = `rgba(200, 210, 230, ${0.35 + glow * 0.5})`;
+    ctx.font = `${Math.round(Math.max(10, 12 * s.scale))}px Inter, system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.fillText(name, s.x, s.y + size + 13);
+  }
+}
+
+function drawObject(p, trail, index) {
+  const [x, y, z] = p;
+  const s = project(x, y, z);
+  const ground = project(x, y, 0);
+  // Its drop to the floor, and its shadow there.
+  if (z > 0.02) {
+    ctx.strokeStyle = "rgba(170, 92, 195, 0.35)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 4]);
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(ground.x, ground.y); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(170, 92, 195, 0.18)";
+    ctx.beginPath(); ctx.ellipse(ground.x, ground.y, 9 * ground.scale, 3 * ground.scale, 0, 0, Math.PI * 2); ctx.fill();
+  }
+  // Where it has just been.
+  if (trail.length > 1) {
+    for (let i = 1; i < trail.length; i++) {
+      const a = project(...trail[i - 1]), b = project(...trail[i]);
+      ctx.strokeStyle = `rgba(214, 160, 235, ${0.5 * (1 - i / trail.length)})`;
+      ctx.lineWidth = 4 * s.scale * (1 - i / trail.length) + 0.5;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+  }
+  const radius = 7 * s.scale;
+  const gradient = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, radius * 3.2);
+  gradient.addColorStop(0, "rgba(214, 150, 240, 0.55)");
+  gradient.addColorStop(1, "rgba(170, 92, 195, 0)");
+  ctx.fillStyle = gradient;
+  ctx.beginPath(); ctx.arc(s.x, s.y, radius * 3.2, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#f6e9fb";
+  ctx.beginPath(); ctx.arc(s.x, s.y, radius, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "rgba(170, 92, 195, 0.9)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+// ---- Each frame ------------------------------------------------------------------------
+
+function frame() {
+  ctx.clearRect(0, 0, view.w, view.h);
+  if (now.playing) {
+    const t = position();
+    if (now.demo && now.duration && t > now.duration) {
+      // The demo file loops: start again from its beginning.
+      clock = { position: 0, at: performance.now(), paused: false };
+      windows = [];
+    }
+    drawRoom();
+    for (const at of REFERENCE) drawSpeaker(at, null, "", false);
+
+    const w = windowAt(t);
+    const speakers = w && w.levels ? w.levels.speakers : [];
+    const levels = levelsAt(t);
+    speakers.forEach((sp, i) => drawSpeaker(sp.at, levels ? levels[i] : null, sp.name, sp.name === "LFE"));
+    meterEls.forEach((fill, i) => {
+      const glow = levels ? loudness(levels[i]) : 0;
+      fill.style.height = `${(glow * 100).toFixed(1)}%`;
+    });
+
+    const objects = objectsAt(t);
+    let sounding = 0, moving = 0;
+    if (objects) {
+      // Draw the farthest first, so nearer objects sit on top.
+      const order = objects.p.map((p, i) => [p, i]).filter(([p]) => p).sort((a, b) => b[0][1] - a[0][1]);
+      for (const [p, i] of order) {
+        const trail = [];
+        for (let k = 1; k <= 8; k++) {
+          const back = objectsAt(t - k * TRAIL_SECONDS / 8);
+          const q = back && back.p[i];
+          if (!q) break;
+          trail.push([q[0], q[1], q[2]]);
+        }
+        const earlier = objectsAt(t - 0.5);
+        const was = earlier && earlier.p[i];
+        if (was && Math.hypot(was[0] - p[0], was[1] - p[1], was[2] - p[2]) > 0.02) moving++;
+        sounding++;
+        drawObject(p, [[p[0], p[1], p[2]], ...trail], i);
+      }
+    }
+    const summary = document.getElementById("summary");
+    if (now.objects && objectInfo) {
+      const lfe = objectInfo.beds.length ? " and the LFE" : "";
+      summary.innerHTML = `${objectInfo.count} objects${lfe} <span>· ${sounding} sounding now · ${moving} moving</span>`;
+    } else if (speakers.length) {
+      summary.innerHTML = `${speakers.length} channels <span>· lit by how loud each is</span>`;
+    } else {
+      summary.innerHTML = `<span>Reading the sound…</span>`;
+    }
+    document.getElementById("time").textContent = clockText(t);
+    document.getElementById("state").textContent = now.paused ? "Paused" : (now.demo ? "Demo (looping)" : "Playing");
+  }
+  requestAnimationFrame(frame);
+}
+
+poll();
+setInterval(poll, 1000);
+setInterval(refill, 500);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

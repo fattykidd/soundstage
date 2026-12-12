@@ -1,0 +1,393 @@
+//! Soundstage: a live view of a film's sound, for the movie playing in Jellyfin.
+//!
+//! It follows a Jellyfin session (`jellyfin.rs`), reads the playing file from
+//! the server's own disks a few seconds ahead of the playhead, and serves a web
+//! page that draws the room: Atmos objects where the mix puts them
+//! (`objects.rs`), and every speaker of the track lit by how loud it is
+//! (`levels.rs`).
+
+mod jellyfin;
+mod levels;
+mod media;
+mod mkv;
+mod objects;
+
+use axum::extract::{Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, RwLock};
+
+use jellyfin::{Jellyfin, Position};
+use media::{AudioStream, ObjectSource};
+
+const PAGE: &str = include_str!("../web/index.html");
+/// How often Jellyfin is asked what's playing.
+const POLL: Duration = Duration::from_secs(1);
+/// The longest stretch read at once.
+const MAX_WINDOW_SECONDS: f64 = 15.0;
+
+struct Config {
+    port: u16,
+    ffmpeg: String,
+    ffprobe: String,
+    jellyfin: Option<Jellyfin>,
+    /// Jellyfin's path prefixes and where they are here, for when the two differ.
+    path_map: Vec<(String, String)>,
+    /// A file to loop when nothing is playing, to try the page without Jellyfin.
+    demo_file: Option<String>,
+}
+
+impl Config {
+    fn from_env() -> Config {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let jellyfin = match (var("JELLYFIN_URL"), var("JELLYFIN_API_KEY")) {
+            (Some(url), Some(key)) => Some(Jellyfin::new(&url, &key, var("SOUNDSTAGE_FOLLOW"))),
+            _ => None,
+        };
+        let path_map = var("SOUNDSTAGE_PATH_MAP")
+            .map(|map| {
+                map.split(',')
+                    .filter_map(|pair| pair.split_once('='))
+                    .map(|(from, to)| (from.trim().to_string(), to.trim().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Config {
+            port: var("SOUNDSTAGE_PORT")
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(8098),
+            ffmpeg: var("FFMPEG").unwrap_or_else(|| "ffmpeg".into()),
+            ffprobe: var("FFPROBE").unwrap_or_else(|| "ffprobe".into()),
+            jellyfin,
+            path_map,
+            demo_file: var("SOUNDSTAGE_DEMO_FILE"),
+        }
+    }
+
+    fn local_path(&self, path: &str) -> String {
+        for (from, to) in &self.path_map {
+            if let Some(rest) = path.strip_prefix(from.as_str()) {
+                return format!("{to}{rest}");
+            }
+        }
+        path.to_string()
+    }
+}
+
+/// What the page is showing.
+#[derive(Clone)]
+struct Current {
+    /// The Jellyfin item, or the demo file.
+    key: String,
+    title: String,
+    path: String,
+    stream: AudioStream,
+    has_objects: bool,
+    position: Position,
+    duration: Option<f64>,
+    /// The demo file, looping.
+    demo: bool,
+}
+
+impl Current {
+    fn position(&self) -> f64 {
+        let position = self.position.now();
+        match (self.demo, self.duration) {
+            (true, Some(length)) if length > 0.0 => position % length,
+            _ => position,
+        }
+    }
+}
+
+struct App {
+    config: Config,
+    current: RwLock<Option<Current>>,
+    /// The file objects are read from, kept open between windows.
+    objects: Mutex<Option<(String, usize, Option<ObjectSource>)>>,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt().with_target(false).init();
+    let config = Config::from_env();
+    if config.jellyfin.is_none() && config.demo_file.is_none() {
+        tracing::warn!(
+            "Neither JELLYFIN_URL and JELLYFIN_API_KEY nor SOUNDSTAGE_DEMO_FILE is set: nothing to show."
+        );
+    }
+    let port = config.port;
+    let app = Arc::new(App {
+        config,
+        current: RwLock::new(None),
+        objects: Mutex::new(None),
+    });
+    tokio::spawn(follow(app.clone()));
+
+    let router = Router::new()
+        .route("/", get(|| async { Html(PAGE) }))
+        .route("/api/now", get(now))
+        .route("/api/window", get(window))
+        .with_state(app);
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+        .await
+        .expect("port");
+    tracing::info!("Soundstage on port {port}");
+    axum::serve(listener, router).await.expect("server");
+}
+
+/// Keeps `current` in step with what's playing.
+async fn follow(app: Arc<App>) {
+    let mut interval = tokio::time::interval(POLL);
+    let mut last_error = String::new();
+    loop {
+        interval.tick().await;
+        let playing = match &app.config.jellyfin {
+            Some(jellyfin) => match jellyfin.now_playing().await {
+                Ok(playing) => playing,
+                Err(error) => {
+                    let message = error.to_string();
+                    if message != last_error {
+                        tracing::warn!("Couldn't ask Jellyfin what's playing: {message}");
+                        last_error = message;
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let mut current = app.current.write().await;
+        match playing {
+            Some(playing) => {
+                let path = app.config.local_path(&playing.path);
+                let key = format!("{}:{:?}", playing.item_id, playing.audio_stream);
+                match current.as_mut() {
+                    Some(shown) if shown.key == key => {
+                        shown.position.update(playing.position, playing.paused)
+                    }
+                    _ => {
+                        *current = start(
+                            &app.config,
+                            key,
+                            playing.title,
+                            &path,
+                            playing.audio_stream,
+                            false,
+                        )
+                        .await;
+                        if let Some(shown) = current.as_mut() {
+                            shown.position = Position::new(playing.position, playing.paused);
+                            tracing::info!(
+                                "Following {} on {}: {}",
+                                shown.title,
+                                playing.device,
+                                shown.stream.describe()
+                            );
+                        }
+                    }
+                }
+            }
+            None => match &app.config.demo_file {
+                Some(demo) if current.as_ref().is_none_or(|c| !c.demo) => {
+                    let title = std::path::Path::new(demo)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string());
+                    *current = start(
+                        &app.config,
+                        demo.clone(),
+                        title.unwrap_or_default(),
+                        demo,
+                        None,
+                        true,
+                    )
+                    .await;
+                }
+                Some(_) => {}
+                None => *current = None,
+            },
+        }
+    }
+}
+
+/// What to show for a file: its audio stream (the one asked for, or the first).
+async fn start(
+    config: &Config,
+    key: String,
+    title: String,
+    path: &str,
+    stream: Option<usize>,
+    demo: bool,
+) -> Option<Current> {
+    let info = match media::probe(&config.ffprobe, path).await {
+        Ok(info) => info,
+        Err(error) => {
+            tracing::warn!("Couldn't read {path}: {error}");
+            return None;
+        }
+    };
+    let chosen = stream
+        .and_then(|i| info.audio.iter().find(|s| s.index == i))
+        .or(info.audio.first())?
+        .clone();
+    Some(Current {
+        key,
+        title,
+        path: path.to_string(),
+        has_objects: chosen.profile.contains("Atmos"),
+        stream: chosen,
+        position: Position::new(0.0, false),
+        duration: info.duration,
+        demo,
+    })
+}
+
+#[derive(Serialize)]
+struct Now {
+    playing: bool,
+    title: String,
+    format: String,
+    objects: bool,
+    position: f64,
+    paused: bool,
+    duration: Option<f64>,
+    demo: bool,
+}
+
+async fn now(State(app): State<Arc<App>>) -> Json<Now> {
+    let current = app.current.read().await;
+    Json(match current.as_ref() {
+        Some(c) => Now {
+            playing: true,
+            title: c.title.clone(),
+            format: c.stream.describe(),
+            objects: c.has_objects,
+            position: c.position(),
+            paused: c.position.paused(),
+            duration: c.duration,
+            demo: c.demo,
+        },
+        None => Now {
+            playing: false,
+            title: String::new(),
+            format: String::new(),
+            objects: false,
+            position: 0.0,
+            paused: false,
+            duration: None,
+            demo: false,
+        },
+    })
+}
+
+#[derive(Deserialize)]
+struct WindowQuery {
+    from: f64,
+    seconds: f64,
+}
+
+#[derive(Serialize)]
+struct Window {
+    from: f64,
+    to: f64,
+    levels: Option<levels::LevelWindow>,
+    objects: Option<objects::ObjectWindow>,
+}
+
+/// The sound of `from..from+seconds` of what's playing: channel levels, and
+/// objects for an Atmos track.
+async fn window(State(app): State<Arc<App>>, Query(query): Query<WindowQuery>) -> Response {
+    let Some(current) = app.current.read().await.clone() else {
+        return (StatusCode::NOT_FOUND, "Nothing is playing").into_response();
+    };
+    let from = query.from.max(0.0);
+    let seconds = query.seconds.clamp(0.1, MAX_WINDOW_SECONDS);
+    let stream = &current.stream;
+
+    let levels = levels::read_window(
+        &app.config.ffmpeg,
+        &current.path,
+        stream.index,
+        &stream.layout,
+        stream.channels,
+        from,
+        seconds,
+    );
+    let objects = read_objects(&app, &current, from, seconds);
+    let (levels, objects) = tokio::join!(levels, objects);
+    let levels = levels
+        .map_err(|e| tracing::warn!("Couldn't measure {}: {e}", current.title))
+        .ok();
+    let mut response = Json(Window {
+        from,
+        to: from + seconds,
+        levels,
+        objects,
+    })
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().expect("header"));
+    response
+}
+
+async fn read_objects(
+    app: &App,
+    current: &Current,
+    from: f64,
+    seconds: f64,
+) -> Option<objects::ObjectWindow> {
+    if !current.has_objects {
+        return None;
+    }
+    let mut open = app.objects.lock().await;
+    let stale = open
+        .as_ref()
+        .is_none_or(|(path, index, _)| path != &current.path || *index != current.stream.index);
+    if stale {
+        let source = media::object_source(&current.path, &current.stream);
+        *open = Some((current.path.clone(), current.stream.index, source));
+    }
+    let (_, _, Some(source)) = open.as_mut()? else {
+        return None;
+    };
+    // The reading is quick but blocking: done in place, as one window is read at a time.
+    let result = tokio::task::block_in_place(|| {
+        objects::read_window(
+            &mut source.mkv,
+            source.track,
+            source.codec,
+            from,
+            from + seconds,
+        )
+    });
+    result
+        .map_err(|e| tracing::warn!("Couldn't read the objects of {}: {e}", current.title))
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jellyfin_paths_are_mapped_to_this_container() {
+        let config = Config {
+            port: 0,
+            ffmpeg: String::new(),
+            ffprobe: String::new(),
+            jellyfin: None,
+            path_map: vec![("/data/".into(), "/media/".into())],
+            demo_file: None,
+        };
+        assert_eq!(
+            config.local_path("/data/Movies1/A.mkv"),
+            "/media/Movies1/A.mkv"
+        );
+        assert_eq!(config.local_path("/other/B.mkv"), "/other/B.mkv");
+    }
+}
