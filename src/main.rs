@@ -83,6 +83,11 @@ impl Config {
     fn local_path(&self, path: &str) -> String {
         for (from, to) in &self.path_map {
             if let Some(rest) = path.strip_prefix(from.as_str()) {
+                // A Windows Jellyfin's paths ("D:\Movies\A.mkv") mapped into a Linux
+                // container: the rest of the path takes the container's separators.
+                if to.starts_with('/') {
+                    return format!("{to}{}", rest.replace('\\', "/"));
+                }
                 return format!("{to}{rest}");
             }
         }
@@ -587,5 +592,26 @@ mod tests {
             "/media/Movies1/A.mkv"
         );
         assert_eq!(config.local_path("/other/B.mkv"), "/other/B.mkv");
+    }
+
+    #[test]
+    fn a_windows_jellyfin_s_paths_are_mapped_into_a_linux_container() {
+        let config = Config {
+            port: 0,
+            ffmpeg: String::new(),
+            ffprobe: String::new(),
+            jellyfin: None,
+            path_map: vec![
+                ("D:\\".into(), "/mnt/d/".into()),
+                ("F:\\".into(), "/mnt/f/".into()),
+            ],
+            demo_file: None,
+            offset_ms: 0,
+        };
+        assert_eq!(
+            config.local_path("F:\\JELLYFIN 2\\Movies\\Dune (2021)\\Dune.mkv"),
+            "/mnt/f/JELLYFIN 2/Movies/Dune (2021)/Dune.mkv"
+        );
+        assert_eq!(config.local_path("E:\\X.mkv"), "E:\\X.mkv");
     }
 }
