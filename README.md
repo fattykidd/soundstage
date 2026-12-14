@@ -79,8 +79,11 @@ at `host.docker.internal`, and publishing the port is more dependable there than
 ```ini
 # .env
 JELLYFIN_URL=http://host.docker.internal:8096
-SOUNDSTAGE_PATH_MAP=D:\=/mnt/d/,E:\=/mnt/e/
+SOUNDSTAGE_PATH_MAP='D:\=/mnt/d/,E:\=/mnt/e/'
 ```
+
+Keep the single quotes: they keep the `\` as it is, in Docker Compose and in
+`soundstage.env` alike.
 
 Add Jellyfin's base URL to `JELLYFIN_URL` if it has one (Dashboard › Networking),
 such as `http://host.docker.internal:8096/jellyfin`.
@@ -205,6 +208,11 @@ Pushing to `main` builds `ghcr.io/<owner>/soundstage:latest`
 (`.github/workflows/docker.yaml`). A tag such as `v0.4.0` also builds the
 version's image, and the downloads for each system, attached to its release
 with that version's notes from `CHANGELOG.md` (`.github/workflows/release.yaml`).
+
+## Thanks
+
+- [@andysub](https://github.com/andysub), for Windows Jellyfin paths in Docker
+  ([#1](https://github.com/fattykidd/soundstage/pull/1)).
 
 ## Licence
 

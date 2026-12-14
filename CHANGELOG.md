@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1
+- Jellyfin on Windows, Soundstage in Docker: `SOUNDSTAGE_PATH_MAP` maps Windows paths
+  (`D:\=/mnt/d/`) into the container, and the README shows a Docker Desktop setup. Thanks to
+  [@andysub](https://github.com/andysub) for this
+  ([#1](https://github.com/fattykidd/soundstage/pull/1)).
+- Only Windows prefixes have their `\` turned into `/`, so a Linux mapping keeps a file name
+  with a backslash in it as it is; and the README's example quotes the map, which Soundstage's
+  own settings reader needs.
+
 ## 0.5.0
 - A layout for Unfolded Circle remotes' web views (firmware 2.14 and later): add
   `?remote` to the address. The room fills the remote's tall screen, seen from higher

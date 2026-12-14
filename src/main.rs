@@ -84,8 +84,9 @@ impl Config {
         for (from, to) in &self.path_map {
             if let Some(rest) = path.strip_prefix(from.as_str()) {
                 // A Windows Jellyfin's paths ("D:\Movies\A.mkv") mapped into a Linux
-                // container: the rest of the path takes the container's separators.
-                if to.starts_with('/') {
+                // container: the rest of the path takes the container's separators. Only
+                // for a Windows prefix, so a Linux file name with a backslash in it is kept.
+                if from.contains('\\') && to.starts_with('/') {
                     return format!("{to}{}", rest.replace('\\', "/"));
                 }
                 return format!("{to}{rest}");
@@ -613,5 +614,19 @@ mod tests {
             "/mnt/f/JELLYFIN 2/Movies/Dune (2021)/Dune.mkv"
         );
         assert_eq!(config.local_path("E:\\X.mkv"), "E:\\X.mkv");
+    }
+
+    #[test]
+    fn a_linux_mapping_keeps_backslashes_in_file_names() {
+        let config = Config {
+            port: 0,
+            ffmpeg: String::new(),
+            ffprobe: String::new(),
+            jellyfin: None,
+            path_map: vec![("/data/".into(), "/media/".into())],
+            demo_file: None,
+            offset_ms: 0,
+        };
+        assert_eq!(config.local_path("/data/AC\\DC.mkv"), "/media/AC\\DC.mkv");
     }
 }
