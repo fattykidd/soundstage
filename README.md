@@ -61,6 +61,30 @@ the same media at the same paths), in Docker or on its own.
    ```
 5. Open `http://<server>:8098` and play something in Jellyfin.
 
+**Jellyfin on Windows, Soundstage in Docker Desktop.** Jellyfin then reports
+Windows paths, such as `D:\Movies\A.mkv`. Mount the drives read-only and map
+them with `SOUNDSTAGE_PATH_MAP`. Docker Desktop reaches Jellyfin on the same PC
+at `host.docker.internal`, and publishing the port is more dependable there than
+`network_mode: host`:
+
+```yaml
+    # in compose.yaml, instead of network_mode: host
+    ports:
+      - "8098:8098"
+    volumes:
+      - { type: bind, source: "D:/", target: /mnt/d, read_only: true }
+      - { type: bind, source: "E:/", target: /mnt/e, read_only: true }
+```
+
+```ini
+# .env
+JELLYFIN_URL=http://host.docker.internal:8096
+SOUNDSTAGE_PATH_MAP=D:\=/mnt/d/,E:\=/mnt/e/
+```
+
+Add Jellyfin's base URL to `JELLYFIN_URL` if it has one (Dashboard › Networking),
+such as `http://host.docker.internal:8096/jellyfin`.
+
 ### Without Docker (Linux, Windows, macOS)
 
 Each [release](https://github.com/fattykidd/soundstage/releases) has a download
@@ -121,7 +145,7 @@ for Linux (x86-64 and ARM, such as a Raspberry Pi or a NAS), Windows and macOS
 | `SOUNDSTAGE_FOLLOW` | Only follow sessions whose device or client name contains this, such as `JellyELEC`. Empty: the first movie or episode playing. |
 | `SOUNDSTAGE_OFFSET_MS` | How many milliseconds after the picture the sound is heard, through your receiver. The page starts from this; its Sync buttons fine-tune it per browser. |
 | `SOUNDSTAGE_PORT` | The page's port. 8098 by default. |
-| `SOUNDSTAGE_PATH_MAP` | When Jellyfin's paths differ from this container's: `jellyfin-prefix=here-prefix`, comma separated. |
+| `SOUNDSTAGE_PATH_MAP` | When Jellyfin's paths differ from this container's: `jellyfin-prefix=here-prefix`, comma separated. A Windows Jellyfin's paths can be mapped into the container too, such as `D:\=/mnt/d/`: the rest of the path then takes `/`. |
 | `SOUNDSTAGE_DEMO_FILE` | A file to loop while nothing is playing, to try the page. |
 | `FFMPEG`, `FFPROBE` | Where ffmpeg and ffprobe are, when Soundstage can't find them. |
 
